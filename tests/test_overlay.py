@@ -811,9 +811,23 @@ class TestLoadingLook:
         assert _Colors.BORDER in cr.colours
         assert _Colors.BORDER_LOADING not in cr.colours
 
-    def test_window_is_click_through(self, mock_gtk):
+    def test_window_is_click_through(self, mock_gtk, monkeypatch):
+        import sys
+
+        fake_cairo = MagicMock()
+        monkeypatch.setitem(sys.modules, "cairo", fake_cairo)
         win = _visible_window()
-        win._window.input_shape_combine_region.assert_called_once()
+        win._window.input_shape_combine_region.assert_called_once_with(
+            fake_cairo.Region.return_value
+        )
+
+    def test_pill_still_shows_without_pycairo(self, mock_gtk, monkeypatch):
+        import sys
+
+        monkeypatch.setitem(sys.modules, "cairo", None)  # import raises
+        win = _visible_window()
+        assert win._visible_state is True
+        win._window.input_shape_combine_region.assert_not_called()
 
     def test_window_is_sized_for_the_widest_pill(self, mock_gtk):
         from linux_whisper.overlay import _LOADING_PILL_WIDTH, _PILL_HEIGHT
