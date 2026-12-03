@@ -32,11 +32,15 @@ import weakref
 from dataclasses import dataclass
 from math import isfinite
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from linux_whisper.config import MODELS_DIR, Config
 from linux_whisper.stt.engine import TranscriptResult, TranscriptSegment
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 logger = logging.getLogger(__name__)
 
@@ -487,18 +491,27 @@ class WhisperGPUEngine:
         process = self._process
         return self._worker_ready and process is not None and process.poll() is None
 
-    def preload(self) -> None:
+    def preload(self, then: Callable[[], None] | None = None) -> None:
         """Load the model on a background thread, so the first dictation need not.
 
         Not part of the ``STTEngine`` protocol. A stream started meanwhile
         waits for this load instead of starting its own. The idle-unload
         countdown starts once the model is loaded. A failure is logged and
-        left for the first stream to retry.
+        left for the first stream to retry. *then* runs on the same thread
+        once the load has finished or failed.
+
+        Nothing else may load a model in this process while the worker
+        starts: a llama.cpp load running alongside the startup handshake
+        made this thread vanish mid-``select()`` on the development
+        machine, leaving the engine lock held and every later dictation
+        blocked. *then* is how the app chains its LLM load after this one.
         """
-        thread = threading.Thread(target=self._preload, name="whisper-gpu-preload", daemon=True)
+        thread = threading.Thread(
+            target=self._preload, args=(then,), name="whisper-gpu-preload", daemon=True
+        )
         thread.start()
 
-    def _preload(self) -> None:
+    def _preload(self, then: Callable[[], None] | None = None) -> None:
         try:
             with self._lock:
                 self._ensure_worker()
@@ -509,6 +522,11 @@ class WhisperGPUEngine:
                 "the first dictation will retry",
                 exc_info=True,
             )
+        if then is not None:
+            try:
+                then()
+            except Exception:
+                logger.exception("Callback after the GPU worker preload failed")
 
     def _arm_idle_timer(self) -> None:
         """(Re)start the idle countdown; caller holds ``_lock``.

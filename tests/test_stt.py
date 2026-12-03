@@ -1632,3 +1632,38 @@ class TestGPUPreload:
             _transcribe_silence(engine)
             assert len(processes) == 2
             engine.close()
+
+    def test_then_runs_after_the_load(self, monkeypatch):
+        engine = _synthetic_gpu_engine()
+        seen = []
+        with _synthetic_gpu_workers(monkeypatch, "slow_start"):
+            engine.preload(lambda: seen.append(engine.is_loaded))
+            assert _wait_until(lambda: seen)
+            assert seen == [True]  # not before the worker was ready
+            engine.close()
+
+    def test_then_runs_after_a_failed_load_too(self, monkeypatch):
+        import linux_whisper.stt.whisper_gpu as whisper_gpu
+
+        monkeypatch.setattr(whisper_gpu, "_WORKER_STARTUP_TIMEOUT", 0.2)
+        engine = _synthetic_gpu_engine()
+        seen = []
+        with _synthetic_gpu_workers(monkeypatch, "startup_hang"):
+            engine.preload(lambda: seen.append(engine.is_loaded))
+            assert _wait_until(lambda: seen)
+            assert seen == [False]
+            engine.close()
+
+    def test_a_failing_then_is_logged(self, monkeypatch, caplog):
+        engine = _synthetic_gpu_engine()
+
+        def boom():
+            raise RuntimeError("boom")
+
+        with _synthetic_gpu_workers(monkeypatch, "serve"):
+            with caplog.at_level("ERROR", logger="linux_whisper.stt.whisper_gpu"):
+                engine.preload(boom)
+                assert _wait_until(
+                    lambda: any("Callback after" in r.getMessage() for r in caplog.records)
+                )
+            engine.close()

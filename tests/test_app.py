@@ -1759,27 +1759,43 @@ class TestLoadingFeedGeneration:
 
 
 class TestSTTPreloadWiring:
-    async def test_run_preloads_the_stt_model(self):
-        app = _make_app()
-        app._hotkey = app._audio = app._overlay = app._tray = app._polish = None
-        app._stt = MagicMock()
-        app._shutdown_event.set()
-        await app.run()
-        app._stt.preload.assert_called_once_with()
+    """The STT model preloads at startup, and the LLM only after it.
 
-    async def test_engine_without_preload_is_fine(self):
-        app = _make_app()
-        app._hotkey = app._audio = app._overlay = app._tray = app._polish = None
-        app._stt = MagicMock(spec=["start_stream"])
-        app._shutdown_event.set()
-        await app.run()  # must not raise
+    A llama.cpp load running alongside the GPU worker's startup handshake
+    made the preload thread vanish on the development machine, leaving the
+    engine lock held and every dictation blocked.
+    """
 
-    async def test_preload_error_is_logged_not_raised(self, caplog):
+    def _app(self, stt, polish=None):
         app = _make_app()
-        app._hotkey = app._audio = app._overlay = app._tray = app._polish = None
-        app._stt = MagicMock()
-        app._stt.preload.side_effect = RuntimeError("boom")
+        app._hotkey = app._audio = app._overlay = app._tray = None
+        app._stt = stt
+        app._polish = polish
         app._shutdown_event.set()
+        return app
+
+    async def test_llm_preload_is_chained_after_the_stt_preload(self):
+        polish = MagicMock()
+        stt = MagicMock()
+        await self._app(stt, polish).run()
+        stt.preload.assert_called_once_with(polish.preload_llm)
+        polish.preload_llm.assert_not_called()  # the engine calls it when done
+
+    async def test_without_polish_the_stt_preload_has_no_follow_up(self):
+        stt = MagicMock()
+        await self._app(stt).run()
+        stt.preload.assert_called_once_with(None)
+
+    async def test_engine_without_preload_gets_the_llm_loaded_directly(self):
+        polish = MagicMock()
+        await self._app(MagicMock(spec=["start_stream"]), polish).run()
+        polish.preload_llm.assert_called_once_with()
+
+    async def test_preload_error_is_logged_and_the_llm_still_loads(self, caplog):
+        polish = MagicMock()
+        stt = MagicMock()
+        stt.preload.side_effect = RuntimeError("boom")
         with caplog.at_level("WARNING", logger="linux_whisper.app"):
-            await app.run()
+            await self._app(stt, polish).run()
         assert any("background" in r.getMessage() for r in caplog.records)
+        polish.preload_llm.assert_called_once_with()
