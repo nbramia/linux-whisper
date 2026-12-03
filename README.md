@@ -52,7 +52,7 @@ Press hotkey         Capture audio        Transcribe            Polish text     
  CPU-only fallback:   ~2.6s total (simple) / ~2.9s (with LLM)
 ```
 
-**Process isolation:** The GPU STT engine (whisper.cpp/pywhispercpp) runs in a separate subprocess to avoid a ROCm shared-library conflict with onnxruntime (used by Silero VAD, BERT, ELECTRA). The worker process loads the model once, stays warm between transcriptions, and communicates via deadline-bounded stdin/stdout frames. A startup, pipe, protocol, or inference failure terminates and reaps that worker before the next stream creates a replacement; malformed success payloads are failures, while genuine no-speech remains a normal empty result. Segment times beyond the measured clip are clamped to its duration (whisper.cpp predicts them on silence-padded audio); negative, non-finite, or reversed timings are protocol failures. After `stt.gpu_idle_unload_s` seconds (default 1200, i.e. 20 minutes) with no stream in progress and no transcription, the worker is stopped, releasing its GPU memory and its hardware SDMA queue for other GPU jobs; the next dictation starts a fresh worker and pays the model load once (about 4 s, but up to ~30 s when the GPU is busy). Set it to `0` to keep the worker loaded indefinitely. Dictations longer than 30 seconds are transcribed while you speak: each completed 30 s window, cut at a pause, goes to the worker in the background, so after release only the last window remains and a long dictation finishes about as fast as a short one. Gain control is applied per window. This is transparent — the `WhisperGPUEngine` implements the same `STTEngine` protocol as all other backends.
+**Process isolation:** The GPU STT engine (whisper.cpp/pywhispercpp) runs in a separate subprocess to avoid a ROCm shared-library conflict with onnxruntime (used by Silero VAD, BERT, ELECTRA). The worker process loads the model once, stays warm between transcriptions, and communicates via deadline-bounded stdin/stdout frames. A startup, pipe, protocol, or inference failure terminates and reaps that worker before the next stream creates a replacement; malformed success payloads are failures, while genuine no-speech remains a normal empty result. Segment times beyond the measured clip are clamped to its duration (whisper.cpp predicts them on silence-padded audio); negative, non-finite, or reversed timings are protocol failures. After `stt.gpu_idle_unload_s` seconds (default 1200, i.e. 20 minutes) with no stream in progress and no transcription, the worker is stopped, releasing its GPU memory and its hardware SDMA queue for other GPU jobs; the next dictation starts a fresh worker and pays the model load once (about 4 s, but up to ~30 s when the GPU is busy). The worker is also loaded in the background when the service starts, so the first dictation does not wait for it. Set it to `0` to keep the worker loaded indefinitely. Dictations longer than 30 seconds are transcribed while you speak: each completed 30 s window, cut at a pause, goes to the worker in the background, so after release only the last window remains and a long dictation finishes about as fast as a short one. Gain control is applied per window. This is transparent — the `WhisperGPUEngine` implements the same `STTEngine` protocol as all other backends.
 
 The polish pipeline uses a hybrid approach:
 
@@ -349,11 +349,18 @@ which is the normal experience before running `config init`.
 
 A floating pill appears on the monitor under your pointer when recording
 starts, shows live audio-level bars driven by the actual microphone signal,
-and disappears when recording stops — the primary recording indicator,
+and disappears once the text is typed — the primary recording indicator,
 positioned per `overlay.position` in config. It runs on GTK3 via XWayland
 (GTK4 has no window-positioning API on Wayland, and GNOME's Mutter compositor
 doesn't implement `wlr-layer-shell`) and never takes input focus, so dictated
 text always lands in whatever application you're actually typing into.
+
+It has three looks:
+- **Normal:** live bars, green while you speak.
+- **Amber, "Loading model · keep talking":** the speech model is still loading. That happens only if you start dictating right after the service starts, because the model loads in the background at startup. Everything you say meanwhile is recorded and transcribed, and the bars show it.
+- **Blue, with a sweeping pulse:** the key has been released and the text is being transcribed. It lasts until the text is typed.
+
+Clicks pass through the pill.
 
 Getting onto XWayland requires forcing `GDK_BACKEND=x11` before this process
 imports anything GTK-related — including the system tray, which is also

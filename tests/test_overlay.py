@@ -664,3 +664,196 @@ class TestTeardownClearsTheWindowReference:
         overlay.set_speech_active(True)
         overlay.push_audio_level(0.5)
         assert mock_gtk.GLib.idle_add.call_count == calls_before
+
+
+# ---------------------------------------------------------------------------
+# Loading and transcribing looks
+# ---------------------------------------------------------------------------
+
+
+class _RecordingCairo:
+    """Cairo context stand-in that records colours and text drawn."""
+
+    def __init__(self, text_width: float = 160.0):
+        self.colours: list[tuple] = []
+        self.texts: list[str] = []
+        self.font_sizes: list[float] = []
+        self.rects: list[tuple] = []
+        self._text_width = text_width
+
+    def set_source_rgba(self, *rgba):
+        self.colours.append(rgba)
+
+    def show_text(self, text):
+        self.texts.append(text)
+
+    def set_font_size(self, size):
+        self.font_sizes.append(size)
+
+    def text_extents(self, text):
+        scale = self.font_sizes[-1] / 12.0
+        return (0.0, -9.0 * scale, self._text_width * scale, 9.0 * scale,
+                self._text_width * scale, 0.0)
+
+    def arc(self, *args):
+        self.rects.append(args)
+
+    def __getattr__(self, name):
+        return lambda *a, **k: None
+
+
+def _visible_window(phase=None):
+    from linux_whisper.overlay import _OverlayWindow
+
+    win = _OverlayWindow("bottom-center")
+    win._start_tick = lambda: None
+    if phase is None:
+        win.set_recording(True)
+    else:
+        win.set_recording(True, phase)
+    win._window.get_allocated_width.return_value = 320
+    win._window.get_allocated_height.return_value = 40
+    return win
+
+
+class TestPhases:
+    def test_show_opens_in_the_requested_phase(self, mock_gtk):
+        from linux_whisper.overlay import PHASE_LOADING, PHASE_RECORDING
+
+        assert _visible_window().phase == PHASE_RECORDING
+        assert _visible_window(PHASE_LOADING).phase == PHASE_LOADING
+
+    def test_hide_resets_to_the_recording_look(self, mock_gtk):
+        from linux_whisper.overlay import PHASE_LOADING, PHASE_RECORDING
+
+        win = _visible_window(PHASE_LOADING)
+        win.set_recording(False)
+        assert win.phase == PHASE_RECORDING
+
+    def test_set_phase_switches_a_visible_pill(self, mock_gtk):
+        from linux_whisper.overlay import PHASE_LOADING, PHASE_TRANSCRIBING
+
+        win = _visible_window(PHASE_LOADING)
+        win.set_phase(PHASE_TRANSCRIBING)
+        assert win.phase == PHASE_TRANSCRIBING
+
+    def test_set_phase_is_ignored_while_hidden(self, mock_gtk):
+        from linux_whisper.overlay import PHASE_RECORDING, PHASE_TRANSCRIBING, _OverlayWindow
+
+        win = _OverlayWindow("bottom-center")
+        win.set_phase(PHASE_TRANSCRIBING)  # e.g. a late stop after hide
+        assert win.phase == PHASE_RECORDING
+
+    def test_unknown_phase_is_ignored(self, mock_gtk, caplog):
+        from linux_whisper.overlay import PHASE_RECORDING
+
+        win = _visible_window()
+        with caplog.at_level(logging.WARNING, logger="linux_whisper.overlay"):
+            win.set_phase("bogus")
+        assert win.phase == PHASE_RECORDING
+        assert any("bogus" in r.getMessage() for r in caplog.records)
+
+    def test_facade_show_loading_and_set_phase_dispatch(self, mock_gtk):
+        from linux_whisper.overlay import PHASE_LOADING, PHASE_TRANSCRIBING
+
+        overlay = Overlay()
+        overlay.start()
+        try:
+            overlay.show(loading=True)
+            assert overlay._window.phase == PHASE_LOADING
+            calls_before = mock_gtk.GLib.idle_add.call_count
+            overlay.set_phase(PHASE_TRANSCRIBING)
+            assert mock_gtk.GLib.idle_add.call_count > calls_before
+            assert overlay._window.phase == PHASE_TRANSCRIBING
+            overlay.hide()
+            overlay.show()
+            assert overlay._window.phase == "recording"
+        finally:
+            overlay.stop()
+
+
+class TestLoadingLook:
+    def test_loading_bars_follow_the_microphone(self, mock_gtk):
+        from linux_whisper.overlay import PHASE_LOADING
+
+        win = _visible_window(PHASE_LOADING)
+        win.push_audio_level(0.9)
+        for _ in range(20):
+            win._update_bars()
+        assert min(win._bar_heights) > 0.8
+
+    def test_loading_draws_the_caption_in_amber(self, mock_gtk):
+        from linux_whisper.overlay import _LOADING_CAPTION, PHASE_LOADING, _Colors
+
+        win = _visible_window(PHASE_LOADING)
+        cr = _RecordingCairo()
+        assert win._draw(None, cr) is True
+        assert cr.texts == [_LOADING_CAPTION]
+        assert "keep talking" in _LOADING_CAPTION
+        assert _Colors.BORDER_LOADING in cr.colours
+        assert _Colors.CAPTION_LOADING in cr.colours
+
+    def test_caption_shrinks_to_fit(self, mock_gtk):
+        from linux_whisper.overlay import _CAPTION_FONT_SIZE, PHASE_LOADING
+
+        win = _visible_window(PHASE_LOADING)
+        cr = _RecordingCairo(text_width=400.0)  # far too wide at full size
+        win._draw(None, cr)
+        assert cr.font_sizes[-1] < _CAPTION_FONT_SIZE
+
+    def test_recording_look_has_no_caption_and_normal_border(self, mock_gtk):
+        from linux_whisper.overlay import _Colors
+
+        win = _visible_window()
+        cr = _RecordingCairo()
+        win._draw(None, cr)
+        assert cr.texts == []
+        assert _Colors.BORDER in cr.colours
+        assert _Colors.BORDER_LOADING not in cr.colours
+
+    def test_window_is_click_through(self, mock_gtk, monkeypatch):
+        import sys
+
+        fake_cairo = MagicMock()
+        monkeypatch.setitem(sys.modules, "cairo", fake_cairo)
+        win = _visible_window()
+        win._window.input_shape_combine_region.assert_called_once_with(
+            fake_cairo.Region.return_value
+        )
+
+    def test_pill_still_shows_without_pycairo(self, mock_gtk, monkeypatch):
+        import sys
+
+        monkeypatch.setitem(sys.modules, "cairo", None)  # import raises
+        win = _visible_window()
+        assert win._visible_state is True
+        win._window.input_shape_combine_region.assert_not_called()
+
+    def test_window_is_sized_for_the_widest_pill(self, mock_gtk):
+        from linux_whisper.overlay import _LOADING_PILL_WIDTH, _PILL_HEIGHT
+
+        win = _visible_window()
+        win._window.set_size_request.assert_called_once_with(_LOADING_PILL_WIDTH, _PILL_HEIGHT)
+
+
+class TestTranscribingLook:
+    def test_bars_sweep_instead_of_following_levels(self, mock_gtk):
+        from linux_whisper.overlay import PHASE_TRANSCRIBING
+
+        win = _visible_window(PHASE_TRANSCRIBING)
+        win.push_audio_level(1.0)  # must be ignored
+        peaks = []
+        for _ in range(60):
+            win._update_bars()
+            peaks.append(max(range(len(win._bar_heights)), key=win._bar_heights.__getitem__))
+        assert max(win._bar_heights) < 0.8
+        assert len(set(peaks)) > 3, "the pulse should move across the bars"
+
+    def test_transcribing_border_is_blue(self, mock_gtk):
+        from linux_whisper.overlay import PHASE_TRANSCRIBING, _Colors
+
+        win = _visible_window(PHASE_TRANSCRIBING)
+        cr = _RecordingCairo()
+        win._draw(None, cr)
+        assert _Colors.BORDER_TRANSCRIBING in cr.colours
+        assert cr.texts == []

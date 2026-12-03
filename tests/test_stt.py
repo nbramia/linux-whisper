@@ -247,6 +247,10 @@ def send(message):
 
 if mode == "startup_hang":
     time.sleep(10)
+if mode == "slow_start":
+    # Takes half a second to load the model, then serves like ``serve``.
+    time.sleep(0.5)
+    mode = "serve"
 
 recv()
 send({"status": "ready"})
@@ -1555,3 +1559,76 @@ class TestGPUWindowedTranscription:
             assert engine.finalize() == TranscriptResult()
             engine.reset()
             _assert_silence_recovery(engine)
+
+
+class TestGPUPreload:
+    """Background model load at app start, and the lock-free loaded flag."""
+
+    def test_not_loaded_until_the_worker_acknowledges(self, monkeypatch):
+        engine = _synthetic_gpu_engine()
+        assert engine.is_loaded is False
+        with _synthetic_gpu_workers(monkeypatch, "serve"):
+            engine.start_stream()
+            assert engine.is_loaded is True
+            engine.reset()
+            engine.close()
+        assert engine.is_loaded is False
+
+    def test_preload_loads_in_the_background(self, monkeypatch):
+        engine = _synthetic_gpu_engine()
+        with _synthetic_gpu_workers(monkeypatch, "slow_start") as processes:
+            started = time.monotonic()
+            engine.preload()
+            assert time.monotonic() - started < 0.2  # does not wait for the load
+            assert _wait_until(lambda: len(processes) == 1)
+            assert engine.is_loaded is False  # still loading
+            assert _wait_until(lambda: engine.is_loaded)
+            engine.close()
+
+    def test_stream_during_preload_waits_for_it_and_reuses_the_worker(self, monkeypatch):
+        engine = _synthetic_gpu_engine()
+        with _synthetic_gpu_workers(monkeypatch, "slow_start", "serve") as processes:
+            engine.preload()
+            assert _wait_until(lambda: len(processes) == 1)
+            _transcribe_silence(engine)
+            assert len(processes) == 1  # no second worker was started
+            assert engine.is_loaded is True
+            engine.close()
+
+    def test_preload_starts_the_idle_countdown(self, monkeypatch, manual_timers):
+        engine = _synthetic_gpu_engine(idle_unload_s=1200)
+        with _synthetic_gpu_workers(monkeypatch, "serve") as processes:
+            engine.preload()
+            assert _wait_until(lambda: engine.is_loaded)
+            assert _wait_until(lambda: len(manual_timers) == 1)
+            manual_timers[-1].fire()
+            assert engine._process is None
+            assert processes[0].wait(timeout=2) is not None
+
+    def test_preload_with_unloading_disabled_arms_no_countdown(
+        self, monkeypatch, manual_timers
+    ):
+        engine = _synthetic_gpu_engine(idle_unload_s=0)
+        with _synthetic_gpu_workers(monkeypatch, "serve"):
+            engine.preload()
+            assert _wait_until(lambda: engine.is_loaded)
+            assert manual_timers == []
+            engine.close()
+
+    def test_failed_preload_is_logged_and_the_next_stream_retries(
+        self, monkeypatch, caplog
+    ):
+        import linux_whisper.stt.whisper_gpu as whisper_gpu
+
+        monkeypatch.setattr(whisper_gpu, "_WORKER_STARTUP_TIMEOUT", 0.2)
+        engine = _synthetic_gpu_engine()
+        with _synthetic_gpu_workers(monkeypatch, "startup_hang", "serve") as processes:
+            with caplog.at_level("WARNING", logger="linux_whisper.stt.whisper_gpu"):
+                engine.preload()
+                assert _wait_until(
+                    lambda: any("Background load" in r.getMessage() for r in caplog.records)
+                )
+            assert engine.is_loaded is False
+            _transcribe_silence(engine)
+            assert len(processes) == 2
+            engine.close()

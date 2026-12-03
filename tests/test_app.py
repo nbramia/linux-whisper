@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import threading
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -1573,3 +1574,212 @@ class TestLLMPreloadWiring:
         app._on_recording_start()
 
         assert order == ["stt", "llm"]
+
+
+# ---------------------------------------------------------------------------
+# Loading look on the pill, and STT preload at startup
+# ---------------------------------------------------------------------------
+
+
+class _LoadingSTT:
+    """STT engine stand-in whose model is not loaded until start_stream."""
+
+    def __init__(self, order: list[str], *, loaded: bool = False, fail: bool = False):
+        self.is_loaded = loaded
+        self._order = order
+        self._fail = fail
+
+    def start_stream(self):
+        self._order.append("stt.start_stream")
+        if self._fail:
+            raise RuntimeError("worker failed to start")
+        self.is_loaded = True
+
+    def feed_audio(self, _chunk):
+        return []
+
+
+def _recording_start_app(stt, order):
+    app = _make_app()
+    app._overlay = MagicMock()
+    app._overlay.show.side_effect = lambda **k: order.append(f"show(loading={k['loading']})")
+    app._overlay.set_phase.side_effect = lambda phase: order.append(f"phase:{phase}")
+    app._audio = MagicMock()
+    app._audio.get_pre_roll.return_value = np.zeros(0, dtype=np.float32)
+    app._stt = stt
+    app._loop = None
+    return app
+
+
+class TestLoadingLook:
+    def test_unloaded_model_shows_loading_then_recording(self):
+        order: list[str] = []
+        app = _recording_start_app(_LoadingSTT(order), order)
+        app._on_recording_start()
+        assert order == ["show(loading=True)", "stt.start_stream", "phase:recording"]
+        assert app._stt_loading is False
+
+    def test_loaded_model_shows_the_normal_pill_only(self):
+        order: list[str] = []
+        app = _recording_start_app(_LoadingSTT(order, loaded=True), order)
+        app._on_recording_start()
+        assert order == ["show(loading=False)", "stt.start_stream"]
+
+    def test_engine_without_the_flag_counts_as_loaded(self):
+        order: list[str] = []
+        stt = MagicMock(spec=["start_stream", "feed_audio"])
+        app = _recording_start_app(stt, order)
+        app._on_recording_start()
+        assert order == ["show(loading=False)"]
+
+    def test_failed_load_clears_the_loading_flag_and_hides(self):
+        order: list[str] = []
+        app = _recording_start_app(_LoadingSTT(order, fail=True), order)
+        with pytest.raises(RuntimeError):
+            app._on_recording_start()
+        assert app._stt_loading is False
+        app._overlay.hide.assert_called_once()
+        assert "phase:recording" not in order
+
+    async def test_levels_reach_the_pill_while_the_model_loads(self):
+        """The bars must move with the voice during the load, before the app
+        reaches the RECORDING state (which only happens after the load)."""
+        order: list[str] = []
+        loop = asyncio.get_running_loop()
+        pushed_during_load: list[float] = []
+        app = _make_app()
+        app._loop = loop
+        app._overlay = MagicMock()
+        app._overlay.push_audio_level.side_effect = (
+            lambda level: pushed_during_load.append((level, app.state.state))
+            if app._stt_loading
+            else None
+        )
+        app._audio = MagicMock()
+        app._audio.get_pre_roll.return_value = np.full(1600, 0.05, dtype=np.float32)
+        load_started = threading.Event()
+        release_load = threading.Event()
+
+        class _SlowSTT(_LoadingSTT):
+            def start_stream(self):
+                load_started.set()
+                assert release_load.wait(5)
+                super().start_stream()
+
+        app._stt = _SlowSTT(order)
+        hotkey_thread = threading.Thread(target=app._on_recording_start)
+        hotkey_thread.start()
+        try:
+            assert await asyncio.to_thread(load_started.wait, 5)
+            for _ in range(50):
+                if pushed_during_load:
+                    break
+                await asyncio.sleep(0.02)
+        finally:
+            release_load.set()
+            await asyncio.to_thread(hotkey_thread.join, 5)
+        assert pushed_during_load, "no level reached the pill during the load"
+        # Before the load ends the state machine has not reached RECORDING.
+        assert all(state is AppState.IDLE for _, state in pushed_during_load)
+        assert all(level > 0.5 for level, _ in pushed_during_load)
+        assert app._stt_loading is False
+        # After the load the normal recording path takes over; end it.
+        await asyncio.sleep(0.05)
+        await app.state.transition(AppState.IDLE)
+        pending = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+        await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), 2)
+
+    async def test_release_switches_the_pill_to_transcribing_before_the_pipeline(self):
+        app = _make_app()
+        order: list[str] = []
+        app._overlay = MagicMock()
+        app._overlay.set_phase.side_effect = lambda phase: order.append(f"phase:{phase}")
+        app._overlay.hide.side_effect = lambda: order.append("hide")
+        app._injector = AsyncMock()
+        await app.state.transition(AppState.RECORDING)
+
+        async def _pipeline():
+            order.append("pipeline")
+            return None
+
+        with patch.object(app, "_process_pipeline", new=_pipeline):
+            await app._handle_recording_stop()
+
+        assert order == ["phase:transcribing", "pipeline", "hide"]
+
+    async def test_feed_audio_levels_runs_while_the_given_condition_holds(self):
+        app = _make_app()
+        app._overlay = MagicMock()
+        app._audio = MagicMock()
+        app._audio.get_pre_roll.return_value = np.full(1600, 0.05, dtype=np.float32)
+        remaining = [3]
+
+        def active():
+            remaining[0] -= 1
+            return remaining[0] >= 0
+
+        with patch("asyncio.sleep", new=AsyncMock()):
+            await app._feed_audio_levels(active)
+        assert app._overlay.push_audio_level.call_count == 3
+
+
+class TestLoadingFeedGeneration:
+    def test_a_stale_loading_feed_stops_when_a_new_load_begins(self):
+        """A level loop from one load must not run on into the next."""
+        order: list[str] = []
+        conditions: list = []
+        seen_during_second_load: list[tuple[bool, bool]] = []
+
+        def capture(active=None):
+            conditions.append(active)
+            return MagicMock()  # stands in for the coroutine
+
+        class _CheckingSTT(_LoadingSTT):
+            def start_stream(self):
+                if len(conditions) == 2:
+                    seen_during_second_load.append((conditions[0](), conditions[1]()))
+                super().start_stream()
+
+        loop = MagicMock()
+        loop.is_closed.return_value = False
+        app = _recording_start_app(_CheckingSTT(order), order)
+        app._loop = loop
+        app._feed_audio_levels = capture
+        app._on_recording_start()
+        app._stt = _CheckingSTT(order)
+        app._on_recording_start()
+
+        for call in loop.call_soon_threadsafe.call_args_list:
+            for arg in call.args:
+                if asyncio.iscoroutine(arg):
+                    arg.close()  # the mock loop never runs them
+
+        assert seen_during_second_load == [(False, True)]
+        assert [c() for c in conditions] == [False, False]  # both loads are over
+
+
+class TestSTTPreloadWiring:
+    async def test_run_preloads_the_stt_model(self):
+        app = _make_app()
+        app._hotkey = app._audio = app._overlay = app._tray = app._polish = None
+        app._stt = MagicMock()
+        app._shutdown_event.set()
+        await app.run()
+        app._stt.preload.assert_called_once_with()
+
+    async def test_engine_without_preload_is_fine(self):
+        app = _make_app()
+        app._hotkey = app._audio = app._overlay = app._tray = app._polish = None
+        app._stt = MagicMock(spec=["start_stream"])
+        app._shutdown_event.set()
+        await app.run()  # must not raise
+
+    async def test_preload_error_is_logged_not_raised(self, caplog):
+        app = _make_app()
+        app._hotkey = app._audio = app._overlay = app._tray = app._polish = None
+        app._stt = MagicMock()
+        app._stt.preload.side_effect = RuntimeError("boom")
+        app._shutdown_event.set()
+        with caplog.at_level("WARNING", logger="linux_whisper.app"):
+            await app.run()
+        assert any("background" in r.getMessage() for r in caplog.records)
