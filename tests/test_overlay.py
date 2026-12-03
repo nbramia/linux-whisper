@@ -89,6 +89,73 @@ class TestComputePillPosition:
         assert y == 160  # 200 - 40, the monitor's bottom edge, not 300
 
 
+class TestTargetMonitor:
+    """Which monitor the pill goes on. The real layout of the development
+    machine: HDMI-1 primary below, DP-1 above, the stale XWayland pointer
+    on DP-1."""
+
+    _HDMI = (0, 1440, 3072, 1728)
+    _DP = (284, 0, 2560, 1440)
+
+    @pytest.fixture
+    def display(self, mock_gtk):
+        import types
+
+        def monitor(geom):
+            m = MagicMock()
+            m.get_geometry.return_value = types.SimpleNamespace(
+                x=geom[0], y=geom[1], width=geom[2], height=geom[3]
+            )
+            return m
+
+        display = mock_gtk.Gdk.Display.get_default.return_value
+        display.get_primary_monitor.return_value = monitor(self._HDMI)
+        display.get_monitor_at_point.return_value = monitor(self._DP)
+        return display
+
+    def test_wayland_session_uses_primary_not_stale_pointer(self, display, monkeypatch):
+        from linux_whisper.overlay import _target_monitor_geometry
+
+        monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+        assert _target_monitor_geometry() == self._HDMI
+        display.get_monitor_at_point.assert_not_called()
+
+    def test_x11_session_follows_pointer(self, display, monkeypatch):
+        from linux_whisper.overlay import _target_monitor_geometry
+
+        monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+        assert _target_monitor_geometry() == self._DP
+
+    def test_x11_without_pointer_falls_back_to_primary(self, display, monkeypatch):
+        from linux_whisper.overlay import _target_monitor_geometry
+
+        monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+        display.get_monitor_at_point.return_value = None
+        assert _target_monitor_geometry() == self._HDMI
+
+    def test_no_primary_falls_back_to_first_monitor(self, display, monkeypatch):
+        from linux_whisper.overlay import _target_monitor_geometry
+
+        monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+        display.get_primary_monitor.return_value = None
+        display.get_monitor.return_value = display.get_monitor_at_point.return_value
+        assert _target_monitor_geometry() == self._DP
+        display.get_monitor.assert_called_once_with(0)
+
+    def test_pill_is_moved_onto_primary_monitor_under_wayland(
+        self, display, mock_gtk, monkeypatch
+    ):
+        from linux_whisper.overlay import _WINDOW_WIDTH, _OverlayWindow
+
+        monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+        window = _OverlayWindow(OverlayConfig().position)
+        window.set_recording(True)
+        expected = compute_pill_position(
+            *self._HDMI, OverlayConfig().position, pill_width=_WINDOW_WIDTH
+        )
+        window._window.move.assert_called_with(*expected)
+
+
 # ---------------------------------------------------------------------------
 # Overlay facade — availability
 # ---------------------------------------------------------------------------

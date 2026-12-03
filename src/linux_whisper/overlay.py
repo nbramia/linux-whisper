@@ -73,6 +73,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import threading
 from collections import deque
 
@@ -255,25 +256,34 @@ def _clamp(value: int, lo: int, hi: int) -> int:
     return max(lo, min(value, hi))
 
 
-def _monitor_geometry_at_pointer() -> tuple[int, int, int, int] | None:
-    """Return (x, y, width, height) of the monitor under the pointer.
+def _target_monitor_geometry() -> tuple[int, int, int, int] | None:
+    """Return (x, y, width, height) of the monitor the pill should go on.
 
-    Uses the pointer rather than window focus: on this machine
-    `xdotool getactivewindow` fails because the focused window is a native
-    Wayland surface, so X11 focus queries cannot resolve the active monitor.
-    The pointer position is reliable under XWayland regardless.
+    In a Wayland session that is the primary monitor. The pill is an
+    XWayland window, and XWayland only learns where the pointer is while it
+    is over another XWayland window. Over native Wayland windows, which is
+    most of them, the position it reports stays wherever the pointer last
+    left an X11 window, so the pill would land on whichever monitor that
+    was. On the development machine that put it on the other screen.
+    Wayland gives an unprivileged client no way to ask where the pointer
+    or the focused window is, so the primary monitor is the best guess.
+
+    On X11 the pointer is accurate, so the pill follows it from screen to
+    screen. The primary monitor is also the fallback when the pointer
+    cannot be read.
     """
     display = Gdk.Display.get_default()
     if display is None:
         return None
-    seat = display.get_default_seat()
-    if seat is None:
-        return None
-    pointer = seat.get_pointer()
-    if pointer is None:
-        return None
-    _, px, py = pointer.get_position()
-    monitor = display.get_monitor_at_point(px, py)
+    monitor = None
+    if not os.environ.get("WAYLAND_DISPLAY"):
+        seat = display.get_default_seat()
+        pointer = seat.get_pointer() if seat is not None else None
+        if pointer is not None:
+            _, px, py = pointer.get_position()
+            monitor = display.get_monitor_at_point(px, py)
+    if monitor is None:
+        monitor = display.get_primary_monitor() or display.get_monitor(0)
     if monitor is None:
         return None
     geom = monitor.get_geometry()
@@ -447,13 +457,13 @@ class _OverlayWindow:
 
         Must be re-asserted after `show_all()` — GTK and the window manager
         can place the window themselves on map. The target monitor is
-        resolved from the pointer on every reveal, so moving between screens
-        works without restarting.
+        resolved on every reveal (see ``_target_monitor_geometry``), so a
+        monitor change takes effect without restarting.
 
         `force` is accepted for call-site clarity; the move is issued
         unconditionally either way.
         """
-        geom = _monitor_geometry_at_pointer()
+        geom = _target_monitor_geometry()
         if geom is None:
             return
         target = compute_pill_position(*geom, self._position, pill_width=_WINDOW_WIDTH)

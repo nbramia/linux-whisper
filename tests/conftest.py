@@ -275,9 +275,11 @@ def mock_gtk(monkeypatch):
     fake_display = x11_display_cls()
 
     # A concrete (not auto-mocked) pointer/monitor geometry, so
-    # `_monitor_geometry_at_pointer()` — exercised for real now that
+    # `_target_monitor_geometry()` — exercised for real now that
     # `set_recording(True)` calls `_reposition()` directly — has real ints
-    # to do arithmetic on instead of chained MagicMocks.
+    # to do arithmetic on instead of chained MagicMocks. The same monitor is
+    # the primary one, which a Wayland session (WAYLAND_DISPLAY set on the
+    # machine running the tests) uses instead of the pointer.
     fake_pointer = MagicMock()
     fake_pointer.get_position.return_value = (None, 960, 540)
     fake_seat = MagicMock()
@@ -287,6 +289,7 @@ def mock_gtk(monkeypatch):
     fake_monitor = MagicMock()
     fake_monitor.get_geometry.return_value = fake_geometry
     fake_display.get_monitor_at_point.return_value = fake_monitor
+    fake_display.get_primary_monitor.return_value = fake_monitor
     fake_gdk.Display.get_default.return_value = fake_display
 
     monkeypatch.setattr(overlay_module, "Gtk", fake_gtk)
