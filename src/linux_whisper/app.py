@@ -266,13 +266,11 @@ class App:
         logger.info("Ready — press %s to dictate", self.config.hotkey)
 
         # Load the speech model now, on its own thread, so the first
-        # dictation after a start does not wait for it (4-31 s measured).
-        self._preload_stt()
-
-        # Warm the stage 4c model now, on its own thread, so the first
-        # self-correction never pays a multi-second load inside a dictation.
-        if self._polish:
-            self._polish.preload_llm()
+        # dictation after a start does not wait for it (4-31 s measured),
+        # then warm the stage 4c model so the first self-correction never
+        # pays a multi-second load inside a dictation. In that order, never
+        # together: see WhisperGPUEngine.preload.
+        self._preload_models()
 
         # Wait for shutdown signal
         await self._shutdown_event.wait()
@@ -280,15 +278,25 @@ class App:
         logger.info("Shutting down...")
         await self.cleanup()
 
-    def _preload_stt(self) -> None:
-        """Start loading the STT model in the background, where the engine can."""
+    def _preload_models(self) -> None:
+        """Load the STT model in the background, then the stage 4c LLM.
+
+        The LLM load starts only once the STT load has finished or failed;
+        an engine without ``preload`` gets the LLM load straight away.
+        """
+        polish = self._polish
+        then = polish.preload_llm if polish is not None else None
         preload = getattr(self._stt, "preload", None)
-        if not callable(preload):
-            return
-        try:
-            preload()
-        except Exception:
-            logger.warning("Could not start loading the STT model in the background", exc_info=True)
+        if callable(preload):
+            try:
+                preload(then)
+                return
+            except Exception:
+                logger.warning(
+                    "Could not start loading the STT model in the background", exc_info=True
+                )
+        if then is not None:
+            then()
 
     async def cleanup(self) -> None:
         """Stop all components cleanly."""
@@ -409,7 +417,7 @@ class App:
             from linux_whisper.stt.engine import create_engine
             self._stt = create_engine(self.config)
             logger.info("STT engine switched to %s/%s", backend, model)
-            self._preload_stt()
+            self._preload_models()
         except Exception:
             logger.exception("Failed to load new STT engine")
             if self._tray:
