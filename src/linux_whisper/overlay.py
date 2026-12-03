@@ -4,6 +4,11 @@ Displays a small semi-transparent pill on screen:
 - Hidden when idle (not recording)
 - Visible with muted indicators when recording but no speech detected
 - Visible with animated audio level bars when speech is detected
+- Wider, amber, and captioned "Loading model · keep talking" while the
+  speech model loads; the bars still follow the microphone, because
+  everything said during the load is recorded and transcribed
+- Blue, with a sweeping pulse instead of levels, once the key is released
+  and until the text has been typed
 
 GTK4 has no window positioning API on Wayland (``gtk_window_move()`` was
 removed) and Mutter (GNOME's compositor) does not implement
@@ -101,6 +106,14 @@ except (ImportError, ValueError) as exc:
 
 _PILL_WIDTH = 200
 _PILL_HEIGHT = 40
+# The window is as wide as the loading pill, the widest shape drawn; the
+# narrower pills are drawn centred in it. The window is click-through (see
+# _make_click_through), so the transparent margins never intercept a click.
+_LOADING_PILL_WIDTH = 320
+_WINDOW_WIDTH = _LOADING_PILL_WIDTH
+_LOADING_BAR_COUNT = 10  # bars drawn beside the caption while loading
+_LOADING_CAPTION = "Loading model \u00b7 keep talking"
+_CAPTION_FONT_SIZE = 12.0
 _PILL_RADIUS = 20
 _BAR_COUNT = 16  # number of audio level bars
 _BAR_WIDTH = 6
@@ -114,6 +127,12 @@ _IDLE_LEVEL = 0.06   # resting bar height when the mic is quiet
 _BAR_ON_SHOW = 0.30  # bar height for the first frame, before audio arrives
 _BAR_ATTACK = 0.55   # rise quickly toward a louder sample
 _BAR_RELEASE = 0.18  # fall back gently, so speech reads as continuous
+
+# What the pill is showing. Recording is the normal look.
+PHASE_RECORDING = "recording"
+PHASE_LOADING = "loading"
+PHASE_TRANSCRIBING = "transcribing"
+_PHASES = (PHASE_RECORDING, PHASE_LOADING, PHASE_TRANSCRIBING)
 
 # cairo operator constants, spelled out numerically to avoid a hard `import
 # cairo` dependency purely for two constants (pycairo ships with PyGObject's
@@ -151,6 +170,43 @@ class _Colors:
     BAR_ACTIVE_PEAK = (0.45, 0.95, 0.68, 1.0)
     # Bars when listening but no speech — visible, not a hint of one
     BAR_IDLE = (0.66, 0.70, 0.80, 0.9)
+    # Loading the speech model: amber, so it cannot be mistaken for the
+    # normal pill, with bars that still follow the microphone.
+    BORDER_LOADING = (0.98, 0.70, 0.20, 1.0)
+    BAR_LOADING = (0.90, 0.62, 0.18, 0.9)
+    BAR_LOADING_PEAK = (1.0, 0.80, 0.35, 1.0)
+    CAPTION_LOADING = (1.0, 0.86, 0.60, 1.0)
+    # Transcribing after release: blue, with a sweeping pulse.
+    BORDER_TRANSCRIBING = (0.45, 0.65, 1.0, 1.0)
+    BAR_TRANSCRIBING = (0.40, 0.60, 0.95, 0.9)
+    BAR_TRANSCRIBING_PEAK = (0.65, 0.82, 1.0, 1.0)
+
+
+def _mix(
+    low: tuple[float, float, float, float],
+    high: tuple[float, float, float, float],
+    t: float,
+) -> tuple[float, float, float, float]:
+    """Blend two RGBA colours: *t* = 0 gives *low*, 1 gives *high* (alpha from *low*)."""
+    return (
+        low[0] + t * (high[0] - low[0]),
+        low[1] + t * (high[1] - low[1]),
+        low[2] + t * (high[2] - low[2]),
+        low[3],
+    )
+
+
+def _bar_colour(
+    phase: str, speech: bool, level: float
+) -> tuple[float, float, float, float]:
+    """Colour of one bar at *level* (0-1) for the pill's phase."""
+    if phase == PHASE_LOADING:
+        return _mix(_Colors.BAR_LOADING, _Colors.BAR_LOADING_PEAK, level)
+    if phase == PHASE_TRANSCRIBING:
+        return _mix(_Colors.BAR_TRANSCRIBING, _Colors.BAR_TRANSCRIBING_PEAK, level)
+    if speech:
+        return _mix(_Colors.BAR_ACTIVE, _Colors.BAR_ACTIVE_PEAK, level)
+    return _Colors.BAR_IDLE
 
 
 # ---------------------------------------------------------------------------
@@ -251,13 +307,13 @@ class _OverlayWindow:
         self._window.set_title("linux-whisper-overlay")
         self._window.set_decorated(False)
         self._window.set_resizable(False)
-        self._window.set_default_size(_PILL_WIDTH, _PILL_HEIGHT)
+        self._window.set_default_size(_WINDOW_WIDTH, _PILL_HEIGHT)
         # set_default_size alone is not enough: a POPUP with no child
         # widget has no natural size to shrink to, and GTK3 allocates a
         # 200x200 square instead of the 200x40 pill. The size request
         # pins it, and also keeps the 30fps redraw to a fifth of the
         # pixels -- this loop holds the GIL, so its cost is not free.
-        self._window.set_size_request(_PILL_WIDTH, _PILL_HEIGHT)
+        self._window.set_size_request(_WINDOW_WIDTH, _PILL_HEIGHT)
         self._window.set_app_paintable(True)
         self._window.set_keep_above(True)
         self._window.set_skip_taskbar_hint(True)
@@ -279,6 +335,7 @@ class _OverlayWindow:
 
         # State
         self._visible_state = False
+        self._phase_name: str = PHASE_RECORDING
         self._speech_active = False
         self._audio_levels: deque[float] = deque(
             [0.0] * _LEVEL_HISTORY, maxlen=_LEVEL_HISTORY
@@ -291,13 +348,18 @@ class _OverlayWindow:
     # -- entry points, always run on the overlay's own GTK thread (marshalled
     #    there by Overlay._dispatch — see the facade below) --
 
-    def set_recording(self, active: bool) -> None:
+    def set_recording(self, active: bool, phase: str = PHASE_RECORDING) -> None:
         """Show or hide the pill. Runs on the overlay thread only — GTK
         calls (`show_all`/`hide`/`move`) are not thread-safe, so this must
-        never be invoked directly from another thread."""
+        never be invoked directly from another thread.
+
+        *phase* is the look to show with; hiding always resets it to the
+        normal recording look.
+        """
         with self._lock:
             was_active = self._visible_state
             self._visible_state = active
+            self._phase_name = phase if active and phase in _PHASES else PHASE_RECORDING
             if not active:
                 self._speech_active = False
                 self._audio_levels.clear()
@@ -319,11 +381,25 @@ class _OverlayWindow:
             # up. Real audio takes over within ~100ms and overwrites this.
             self._bar_heights = [_BAR_ON_SHOW] * _BAR_COUNT
             self._window.show_all()
+            self._make_click_through()
             self._reposition()
             self._start_tick()
         elif not active and was_active:
             self._stop_tick()
             self._window.hide()
+
+    def set_phase(self, phase: str) -> None:
+        """Switch the look of a visible pill; ignored while hidden."""
+        if phase not in _PHASES:
+            logger.warning("Unknown overlay phase %r", phase)
+            return
+        with self._lock:
+            if self._visible_state:
+                self._phase_name = phase
+
+    @property
+    def phase(self) -> str:
+        return self._phase_name
 
     def set_speech_active(self, active: bool) -> None:
         with self._lock:
@@ -352,6 +428,20 @@ class _OverlayWindow:
         self._stop_tick()
         self._window.destroy()
 
+    def _make_click_through(self) -> None:
+        """Give the window an empty input region, so clicks pass through it.
+
+        The window is wider than the normal pill (see _WINDOW_WIDTH), and a
+        transparent margin would otherwise swallow clicks meant for whatever
+        is underneath. Best effort: without pycairo the pill still works.
+        """
+        try:
+            import cairo
+
+            self._window.input_shape_combine_region(cairo.Region())
+        except Exception:
+            logger.debug("Could not make the overlay click-through", exc_info=True)
+
     def _reposition(self, *, force: bool = False) -> None:
         """Move the window to its configured position.
 
@@ -366,7 +456,7 @@ class _OverlayWindow:
         geom = _monitor_geometry_at_pointer()
         if geom is None:
             return
-        target = compute_pill_position(*geom, self._position)
+        target = compute_pill_position(*geom, self._position, pill_width=_WINDOW_WIDTH)
         self._last_position = target
         self._window.move(*target)
 
@@ -397,6 +487,19 @@ class _OverlayWindow:
         with self._lock:
             levels = list(self._audio_levels)
             self._phase += 0.1
+            phase_name = self._phase_name
+
+        if phase_name == PHASE_TRANSCRIBING:
+            # No microphone any more: a pulse sweeping left to right, so the
+            # pill reads as "working on it" rather than "listening".
+            # About one sweep a second at 30 fps.
+            sweep = (self._phase * 6.0) % (_BAR_COUNT + 6) - 3
+            for i in range(_BAR_COUNT):
+                target = 0.12 + 0.6 * math.exp(-((i - sweep) ** 2) / 4.0)
+                current = self._bar_heights[i]
+                rate = _BAR_ATTACK if target > current else _BAR_RELEASE
+                self._bar_heights[i] += (target - current) * rate
+            return
 
         # Bars always follow the measured level. They used to be driven by the
         # `speech` flag instead -- audio-reactive while it was true, and a
@@ -436,40 +539,69 @@ class _OverlayWindow:
         if not self._visible_state:
             return False
 
-        self._draw_rounded_rect(cr, 0, 0, width, height, _PILL_RADIUS)
-        cr.set_source_rgba(*_Colors.BG)
-        cr.fill_preserve()
-        cr.set_source_rgba(*_Colors.BORDER)
-        cr.set_line_width(1.6)
-        cr.stroke()
-
         with self._lock:
             speech = self._speech_active
             bars = list(self._bar_heights)
+            phase_name = self._phase_name
 
-        total_bar_width = _BAR_COUNT * _BAR_WIDTH + (_BAR_COUNT - 1) * _BAR_GAP
-        start_x = (width - total_bar_width) / 2
+        loading = phase_name == PHASE_LOADING
+        pill_width = min(width, _LOADING_PILL_WIDTH if loading else _PILL_WIDTH)
+        pill_x = (width - pill_width) / 2
+        border = {
+            PHASE_LOADING: _Colors.BORDER_LOADING,
+            PHASE_TRANSCRIBING: _Colors.BORDER_TRANSCRIBING,
+        }.get(phase_name, _Colors.BORDER)
+
+        self._draw_rounded_rect(cr, pill_x, 0, pill_width, height, _PILL_RADIUS)
+        cr.set_source_rgba(*_Colors.BG)
+        cr.fill_preserve()
+        cr.set_source_rgba(*border)
+        cr.set_line_width(1.6 if phase_name == PHASE_RECORDING else 2.4)
+        cr.stroke()
+
         center_y = height / 2
+        if loading:
+            # The newest levels, beside the caption.
+            shown = bars[_BAR_COUNT - _LOADING_BAR_COUNT :]
+            start_x = pill_x + _PILL_RADIUS - 4
+        else:
+            shown = bars
+            total_bar_width = _BAR_COUNT * _BAR_WIDTH + (_BAR_COUNT - 1) * _BAR_GAP
+            start_x = pill_x + (pill_width - total_bar_width) / 2
 
-        for i in range(_BAR_COUNT):
-            h = _BAR_MIN_HEIGHT + bars[i] * (_BAR_MAX_HEIGHT - _BAR_MIN_HEIGHT)
+        for i, level in enumerate(shown):
+            h = _BAR_MIN_HEIGHT + level * (_BAR_MAX_HEIGHT - _BAR_MIN_HEIGHT)
             x = start_x + i * (_BAR_WIDTH + _BAR_GAP)
             y = center_y - h / 2
-
-            if speech:
-                t = bars[i]
-                r = _Colors.BAR_ACTIVE[0] + t * (_Colors.BAR_ACTIVE_PEAK[0] - _Colors.BAR_ACTIVE[0])
-                g = _Colors.BAR_ACTIVE[1] + t * (_Colors.BAR_ACTIVE_PEAK[1] - _Colors.BAR_ACTIVE[1])
-                b = _Colors.BAR_ACTIVE[2] + t * (_Colors.BAR_ACTIVE_PEAK[2] - _Colors.BAR_ACTIVE[2])
-                a = _Colors.BAR_ACTIVE[3]
-                cr.set_source_rgba(r, g, b, a)
-            else:
-                cr.set_source_rgba(*_Colors.BAR_IDLE)
-
+            cr.set_source_rgba(*_bar_colour(phase_name, speech, level))
             self._draw_rounded_rect(cr, x, y, _BAR_WIDTH, h, 2)
             cr.fill()
 
+        if loading:
+            text_x = start_x + len(shown) * (_BAR_WIDTH + _BAR_GAP) + 8
+            self._draw_caption(cr, _LOADING_CAPTION, text_x, pill_x + pill_width, center_y)
+
         return True
+
+    @staticmethod
+    def _draw_caption(
+        cr: object, text: str, left: float, pill_right: float, center_y: float
+    ) -> None:
+        """Draw *text* vertically centred, shrinking it to fit the pill."""
+        cr.select_font_face("Sans", 0, 1)  # normal slant, bold weight
+        size = _CAPTION_FONT_SIZE
+        cr.set_font_size(size)
+        available = pill_right - _PILL_RADIUS + 4 - left
+        extents = cr.text_extents(text)
+        text_width = extents[4]  # x_advance
+        if text_width > available > 0:
+            size *= available / text_width
+            cr.set_font_size(size)
+            extents = cr.text_extents(text)
+        y_bearing, text_height = extents[1], extents[3]
+        cr.set_source_rgba(*_Colors.CAPTION_LOADING)
+        cr.move_to(left, center_y - y_bearing - text_height / 2)
+        cr.show_text(text)
 
     @staticmethod
     def _draw_rounded_rect(
@@ -575,10 +707,20 @@ class Overlay:
             self._main_loop = None
         logger.info("Overlay stopped")
 
-    def show(self) -> None:
-        """Show the pill (recording started)."""
+    def show(self, *, loading: bool = False) -> None:
+        """Show the pill (recording started).
+
+        With *loading*, it opens in the loading look: the speech model is
+        still loading, and the recording continues meanwhile.
+        """
         if self._window is not None:
-            self._dispatch(self._window.set_recording, True)
+            phase = PHASE_LOADING if loading else PHASE_RECORDING
+            self._dispatch(self._window.set_recording, True, phase)
+
+    def set_phase(self, phase: str) -> None:
+        """Switch the visible pill to *phase* (one of the ``PHASE_*`` names)."""
+        if self._window is not None:
+            self._dispatch(self._window.set_phase, phase)
 
     def hide(self) -> None:
         """Hide the pill (recording stopped)."""

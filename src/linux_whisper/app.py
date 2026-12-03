@@ -18,6 +18,8 @@ from linux_whisper.inject.injector import leading_space
 from linux_whisper.state import AppState, StateMachine
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from linux_whisper.audio import AudioPipeline
     from linux_whisper.hotkey import HotkeyDaemon
     from linux_whisper.inject import TextInjector
@@ -97,6 +99,12 @@ class App:
         # on the engine that holds its audio.
         self._recording_stt: STTEngine | None = None
         self._stt_feed: asyncio.Future[tuple[int, list[np.ndarray]]] | None = None
+        # True while a recording waits on the hotkey thread for the STT model
+        # to load. Written on that thread, read by the level feed on the loop.
+        self._stt_loading = False
+        # Bumped per load, so a level loop from an earlier load that has not
+        # yet noticed its end never runs on into the next one.
+        self._stt_load_generation = 0
         # The last successful injection: its final character, the daemon that
         # was running and its input counter at that moment.  Decides whether
         # the next dictation needs a leading space (see ``leading_space``).
@@ -257,6 +265,10 @@ class App:
 
         logger.info("Ready — press %s to dictate", self.config.hotkey)
 
+        # Load the speech model now, on its own thread, so the first
+        # dictation after a start does not wait for it (4-31 s measured).
+        self._preload_stt()
+
         # Warm the stage 4c model now, on its own thread, so the first
         # self-correction never pays a multi-second load inside a dictation.
         if self._polish:
@@ -267,6 +279,16 @@ class App:
 
         logger.info("Shutting down...")
         await self.cleanup()
+
+    def _preload_stt(self) -> None:
+        """Start loading the STT model in the background, where the engine can."""
+        preload = getattr(self._stt, "preload", None)
+        if not callable(preload):
+            return
+        try:
+            preload()
+        except Exception:
+            logger.warning("Could not start loading the STT model in the background", exc_info=True)
 
     async def cleanup(self) -> None:
         """Stop all components cleanly."""
@@ -387,6 +409,7 @@ class App:
             from linux_whisper.stt.engine import create_engine
             self._stt = create_engine(self.config)
             logger.info("STT engine switched to %s/%s", backend, model)
+            self._preload_stt()
         except Exception:
             logger.exception("Failed to load new STT engine")
             if self._tray:
@@ -413,10 +436,26 @@ class App:
         # block this thread for seconds when it has to spawn the GPU worker.
         # Audio capture is already running by this point, so the recording
         # itself never waits on the pill.
-        if self._overlay:
-            self._overlay.show()
-
         stt = self._stt
+        # A model still loading (the first dictation after a start, or one
+        # racing the background preload) makes start_stream() block this
+        # thread for seconds. Say so on the pill, and drive its bars from the
+        # microphone meanwhile, because what is said now is recorded.
+        needs_load = stt is not None and not bool(getattr(stt, "is_loaded", True))
+        if self._overlay:
+            self._overlay.show(loading=needs_load)
+        if needs_load:
+            self._stt_load_generation += 1
+            generation = self._stt_load_generation
+            self._stt_loading = True
+            if self._overlay and self._loop is not None and not self._loop.is_closed():
+                self._loop.call_soon_threadsafe(
+                    asyncio.ensure_future,
+                    self._feed_audio_levels(
+                        lambda: self._stt_loading and self._stt_load_generation == generation
+                    ),
+                )
+
         self._recording_stt = stt
         try:
             if stt:
@@ -437,6 +476,10 @@ class App:
             if self._audio:
                 self._audio.stop_recording()
             raise
+        finally:
+            self._stt_loading = False
+        if needs_load and self._overlay:
+            self._overlay.set_phase("recording")
 
         # Bring the stage 4c model back if it was released for idleness.
         # Non-blocking (a lock check, at most a thread start) and placed after
@@ -478,6 +521,11 @@ class App:
         if not await self.state.transition(AppState.PROCESSING):
             return
 
+        # Released: the pill switches from listening to working on it, and
+        # stays that way until the text is typed.
+        if self._overlay:
+            self._overlay.set_phase("transcribing")
+
         try:
             text = await self._process_pipeline()
             if text:
@@ -498,8 +546,13 @@ class App:
                 self._overlay.hide()
             await self.state.transition(AppState.IDLE)
 
-    async def _feed_audio_levels(self) -> None:
+    async def _feed_audio_levels(self, active: Callable[[], bool] | None = None) -> None:
         """Feed the overlay/tray a live speech level while recording.
+
+        Runs while *active* returns True; by default, while the app is in
+        the recording state. A recording waiting for the STT model passes
+        its own condition, because the state only becomes RECORDING after
+        the load.
 
         Three things this has to get right, each of which was wrong before:
 
@@ -525,7 +578,11 @@ class App:
         last_speech = False
         noise_floor = _INITIAL_NOISE_FLOOR
 
-        while self.state.is_recording:
+        if active is None:
+            def active() -> bool:
+                return self.state.is_recording
+
+        while active():
             try:
                 recent = self._audio.get_pre_roll(_LEVEL_WINDOW_S)
                 if len(recent) > 0:

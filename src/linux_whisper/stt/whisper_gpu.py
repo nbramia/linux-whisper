@@ -404,6 +404,9 @@ class WhisperGPUEngine:
         # Bumped on every arm/cancel so a timer that fired just before being
         # cancelled recognises itself as stale once it gets the lock.
         self._idle_generation = 0
+        # True once the current worker has acknowledged loading the model.
+        # Read without the lock by ``is_loaded``.
+        self._worker_ready = False
 
     @staticmethod
     def _resolve_model_path(model_name: str) -> Path:
@@ -436,6 +439,7 @@ class WhisperGPUEngine:
             self._shutdown_worker()
 
         logger.info("Starting whisper.cpp GPU worker subprocess...")
+        self._worker_ready = False
 
         # Run the worker as a script file (not -m module) to avoid the
         # linux_whisper package __init__ chain importing numpy before
@@ -469,7 +473,42 @@ class WhisperGPUEngine:
                 raise
             raise GPUWorkerError("GPU worker failed to start") from exc
 
+        self._worker_ready = True
         logger.info("Whisper GPU worker ready (pid=%d)", self._process.pid)
+
+    @property
+    def is_loaded(self) -> bool:
+        """True when a stream can start without waiting for the model to load.
+
+        Not part of the ``STTEngine`` protocol: the app reads it with a
+        default of True, to choose the overlay's loading look. Lock-free, so
+        the hotkey thread never waits on a load in progress to ask.
+        """
+        process = self._process
+        return self._worker_ready and process is not None and process.poll() is None
+
+    def preload(self) -> None:
+        """Load the model on a background thread, so the first dictation need not.
+
+        Not part of the ``STTEngine`` protocol. A stream started meanwhile
+        waits for this load instead of starting its own. The idle-unload
+        countdown starts once the model is loaded. A failure is logged and
+        left for the first stream to retry.
+        """
+        thread = threading.Thread(target=self._preload, name="whisper-gpu-preload", daemon=True)
+        thread.start()
+
+    def _preload(self) -> None:
+        try:
+            with self._lock:
+                self._ensure_worker()
+                self._arm_idle_timer()
+        except Exception:
+            logger.warning(
+                "Background load of the whisper.cpp GPU worker failed; "
+                "the first dictation will retry",
+                exc_info=True,
+            )
 
     def _arm_idle_timer(self) -> None:
         """(Re)start the idle countdown; caller holds ``_lock``.
@@ -525,6 +564,7 @@ class WhisperGPUEngine:
         self._cancel_idle_timer()
         process = getattr(self, "_process", None)
         self._process = None
+        self._worker_ready = False
         if process is not None:
             _stop_process(process)
 
@@ -540,6 +580,7 @@ class WhisperGPUEngine:
                 return
             self._cancel_idle_timer()
             self._process = None
+            self._worker_ready = False
         _stop_process(process)
 
     # ------------------------------------------------------------------
