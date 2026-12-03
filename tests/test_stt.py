@@ -26,6 +26,11 @@ from linux_whisper.stt.engine import (
     create_engine,
 )
 
+# One int16 sample at 1000 (-30 dBFS). Audio fed to the GPU engine in IPC
+# tests has to be louder than its silence gate, or a short recording is
+# never sent to the worker at all.
+_VOICED = struct.pack("<h", 1000)
+
 # ── TranscriptSegment / TranscriptResult ────────────────────────────────────
 
 
@@ -360,7 +365,7 @@ def _synthetic_gpu_workers(monkeypatch, *modes):
 
 def _assert_silence_recovery(engine) -> None:
     engine.start_stream()
-    engine.feed_audio(b"\x00\x00" * 100)
+    engine.feed_audio(_VOICED * 100)
     result = engine.finalize()
     assert result.full_text == ""
     assert result.segments == []
@@ -525,7 +530,7 @@ class TestGPUWorkerIPC:
         engine = _synthetic_gpu_engine()
         with _synthetic_gpu_workers(monkeypatch, "inference_hang_kill", "silence") as processes:
             engine.start_stream()
-            engine.feed_audio(b"\x00\x00" * 100)
+            engine.feed_audio(_VOICED * 100)
             with pytest.raises(whisper_gpu.GPUWorkerTimeoutError, match="response timed out"):
                 engine.finalize()
 
@@ -540,7 +545,7 @@ class TestGPUWorkerIPC:
         with _synthetic_gpu_workers(monkeypatch, "exit", "silence") as processes:
             engine.start_stream()
             processes[0].wait(timeout=1)
-            engine.feed_audio(b"\x00\x00" * 100)
+            engine.feed_audio(_VOICED * 100)
             with pytest.raises(whisper_gpu.GPUWorkerError, match="unavailable"):
                 engine.finalize()
 
@@ -554,7 +559,7 @@ class TestGPUWorkerIPC:
         engine = _synthetic_gpu_engine()
         with _synthetic_gpu_workers(monkeypatch, "malformed", "silence") as processes:
             engine.start_stream()
-            engine.feed_audio(b"\x00\x00" * 100)
+            engine.feed_audio(_VOICED * 100)
             with pytest.raises(whisper_gpu.GPUWorkerProtocolError, match="invalid JSON"):
                 engine.finalize()
 
@@ -602,7 +607,7 @@ class TestGPUWorkerIPC:
         engine._init_idle_unload(0)
         engine._operation_timeout_s = 1
         engine._stream_started = True
-        engine._audio_buffer = bytearray(b"\x00\x00" * 10)
+        engine._audio_buffer = bytearray(_VOICED * 10)
         failed = FakeWorker({"status": "error", "error": "synthetic"})
         engine._process = failed
 
@@ -616,7 +621,7 @@ class TestGPUWorkerIPC:
         replacement = FakeWorker({"status": "ok", "segments": [], "full_text": ""})
         engine._process = replacement
         engine.start_stream()
-        engine.feed_audio(b"\x00\x00" * 10)
+        engine.feed_audio(_VOICED * 10)
         assert engine.finalize().full_text == ""
         engine._shutdown_worker()
         replacement.close_input()
@@ -674,7 +679,7 @@ def manual_timers(monkeypatch):
 
 def _transcribe_silence(engine) -> None:
     engine.start_stream()
-    engine.feed_audio(b"\x00\x00" * 100)
+    engine.feed_audio(_VOICED * 100)
     assert engine.finalize().full_text == ""
     engine.reset()
 
@@ -725,7 +730,7 @@ class TestGPUIdleUnload:
         with _synthetic_gpu_workers(monkeypatch, "serve") as processes:
             _transcribe_silence(engine)
             engine.start_stream()
-            engine.feed_audio(b"\x00\x00" * 100)
+            engine.feed_audio(_VOICED * 100)
             time.sleep(0.5)  # the stream outlasts the idle period several times
 
             assert engine._process is processes[0]
@@ -743,7 +748,7 @@ class TestGPUIdleUnload:
 
             expired.fire()
             assert engine._process is processes[0]
-            engine.feed_audio(b"\x00\x00" * 100)
+            engine.feed_audio(_VOICED * 100)
             assert engine.finalize().full_text == ""
             engine.close()
 
@@ -802,7 +807,7 @@ class TestGPUIdleUnload:
                 firing.join(timeout=2)
             assert not firing.is_alive()
 
-            engine.feed_audio(b"\x00\x00" * 100)
+            engine.feed_audio(_VOICED * 100)
             assert engine.finalize().full_text == ""
             live = [p for p in processes if p.poll() is None]
             assert live == [engine._process]
@@ -814,7 +819,7 @@ class TestGPUIdleUnload:
         engine = _synthetic_gpu_engine(idle_unload_s=1200)
         with _synthetic_gpu_workers(monkeypatch, "serve") as processes:
             engine.start_stream()
-            engine.feed_audio(b"\x00\x00" * 100)
+            engine.feed_audio(_VOICED * 100)
             engine.reset()  # the stream is dropped without a finalize()
 
             manual_timers[-1].fire()
@@ -830,7 +835,7 @@ class TestGPUIdleUnload:
         engine._operation_timeout_s = 5.0
         with _synthetic_gpu_workers(monkeypatch, "slow_serve") as processes:
             engine.start_stream()
-            engine.feed_audio(b"\x00\x00" * 100)
+            engine.feed_audio(_VOICED * 100)
             results = []
             finalizing = threading.Thread(target=lambda: results.append(engine.finalize()))
             finalizing.start()
@@ -852,7 +857,7 @@ class TestGPUIdleUnload:
             # The new stream is open, so the first finalize arms no countdown.
             assert engine._idle_timer is None
 
-            engine.feed_audio(b"\x00\x00" * 100)
+            engine.feed_audio(_VOICED * 100)
             assert engine.finalize().full_text == ""
             assert engine._idle_timer is not None
             assert engine._process is processes[0]
@@ -869,7 +874,7 @@ class TestGPUIdleUnload:
             monkeypatch, "inference_hang_kill", "serve"
         ) as processes:
             engine.start_stream()
-            engine.feed_audio(b"\x00\x00" * 100)
+            engine.feed_audio(_VOICED * 100)
             errors = []
 
             def run_finalize():
@@ -896,7 +901,7 @@ class TestGPUIdleUnload:
             assert len(errors) == 1
             assert engine._process is processes[1]
             assert processes[1].poll() is None
-            engine.feed_audio(b"\x00\x00" * 100)
+            engine.feed_audio(_VOICED * 100)
             assert engine.finalize().full_text == ""
             engine.close()
             assert processes[1].wait(timeout=2) is not None
@@ -1139,7 +1144,7 @@ class TestParakeetEngine:
         engine._model.recognize.side_effect = RuntimeError("onnx blew up")
 
         engine.start_stream()
-        engine.feed_audio(b"\x00\x00" * 1000)
+        engine.feed_audio(_VOICED * 1000)
         result = engine.finalize()
 
         assert result.full_text == ""
@@ -1155,7 +1160,7 @@ class TestParakeetEngine:
         engine._model.recognize.return_value = "  Hello there.  "
 
         engine.start_stream()
-        engine.feed_audio(b"\x00\x00" * 16000)
+        engine.feed_audio(_VOICED * 16000)
         result = engine.finalize()
 
         assert result.full_text == "Hello there."
@@ -1447,7 +1452,7 @@ class TestGPUWindowedTranscription:
             assert engine._inflight == 1
 
             started = time.monotonic()
-            engine.feed_audio(b"\x00\x00" * _CHUNK)
+            engine.feed_audio(_VOICED * _CHUNK)
             assert time.monotonic() - started < 0.05
 
             # The hotkey thread's start_stream takes only the state lock.
@@ -1505,6 +1510,38 @@ class TestGPUWindowedTranscription:
         numbers = [number for number, _, _ in _parse_echo(result.full_text)]
         assert numbers == ([1, 2] if final_word else [1])
         assert result.duration == pytest.approx((len(window) + len(tail)) / _SR)
+        engine.close()
+
+    @pytest.mark.parametrize(
+        ("audio", "transcribed"),
+        [
+            # Room noise only, the level of the dictation fixtures' floor.
+            (lambda: _noise(0.85, amplitude=120, seed=5), False),
+            # A muted microphone delivers exact zeros.
+            (lambda: _noise(0.85, amplitude=1) * 0, False),
+            # A short word in the noise is above the absolute ceiling.
+            (
+                lambda: __import__("numpy").concatenate(
+                    [_noise(0.6, amplitude=120, seed=5), _noise(0.25, amplitude=1500, seed=6)]
+                ),
+                True,
+            ),
+            # Quiet continuous speech: never louder than twice its own floor,
+            # but above the absolute ceiling, so it is still transcribed.
+            (lambda: _noise(0.85, amplitude=800, seed=7), True),
+        ],
+        ids=["room-noise", "muted-zeros", "short-word", "quiet-speech"],
+    )
+    def test_short_recording_with_nothing_above_the_floor_is_not_sent(
+        self, monkeypatch, audio, transcribed
+    ):
+        engine = self._engine()
+        with _synthetic_gpu_workers(monkeypatch, "echo"):
+            engine.start_stream()
+            _feed_in_chunks(engine, audio())
+            result = engine.finalize()
+        assert bool(result.full_text) is transcribed
+        assert result.duration == pytest.approx(0.85)
         engine.close()
 
     def test_tail_above_absolute_ceiling_is_kept_even_near_the_floor(self, monkeypatch):

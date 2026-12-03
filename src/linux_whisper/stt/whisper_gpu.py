@@ -178,6 +178,11 @@ def _frame_rms(samples: np.ndarray, frame: int) -> np.ndarray:
     return np.asarray(rms, dtype=np.float64)
 
 
+def _quietest_rms(audio: bytes) -> float:
+    """RMS of the quietest 200 ms of *audio* (int16 PCM)."""
+    return float(_frame_rms(np.frombuffer(audio, dtype=np.int16), _FLOOR_FRAME_SAMPLES).min())
+
+
 def _is_silent_tail(tail: bytes, floor_rms: float) -> bool:
     """Whether *tail* holds nothing louder than the stream's noise floor.
 
@@ -784,6 +789,16 @@ class WhisperGPUEngine:
                         len(tail) / (_SAMPLE_RATE * _SAMPLE_WIDTH),
                     )
                     tail = b""
+            elif tail and _is_silent_tail(tail, _quietest_rms(tail)):
+                # A recording under one window with nothing in it but room
+                # noise, or zeros from a muted microphone: whisper would type
+                # "Thank you." for it. Same test as for a tail, against the
+                # recording's own quietest 200 ms.
+                logger.info(
+                    "Nothing above the noise floor in the %.1fs recording; not transcribing",
+                    len(tail) / (_SAMPLE_RATE * _SAMPLE_WIDTH),
+                )
+                tail = b""
             if tail:
                 parts.append((tail_start, self._request(process, tail, timeout_s)))
         finally:

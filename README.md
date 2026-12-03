@@ -347,7 +347,7 @@ which is the normal experience before running `config init`.
 
 ## Recording Overlay
 
-A floating pill appears on the monitor under your pointer when recording
+A floating pill appears (on the primary monitor under Wayland, under your pointer on X11) when recording
 starts, shows live audio-level bars driven by the actual microphone signal,
 and disappears once the text is typed — the primary recording indicator,
 positioned per `overlay.position` in config. It runs on GTK3 via XWayland
