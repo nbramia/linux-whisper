@@ -77,6 +77,12 @@ _SILENT_TAIL_RATIO = 2.0
 # Deliberately above app.py's _ABSOLUTE_SILENCE_RMS (0.004), which sits inside
 # this microphone's trailing-silence range and would never skip a real pause.
 _SILENT_TAIL_CEILING_RMS = 0.01 * 32768
+# Below this (0.004 of full scale, -48 dBFS) audio is silence whatever the
+# floor. In a very quiet room the floor itself can be 0.0009, and the ratio
+# test alone then calls a 0.002 rustle "not silence". Same level as app.py's
+# _ABSOLUTE_SILENCE_RMS, which the speech meter never calls speech; spoken
+# words on this microphone start at 0.016.
+_SILENT_ABSOLUTE_RMS = 0.004 * 32768
 _FLOOR_FRAME_SAMPLES = _SAMPLE_RATE // 5
 _TAIL_FRAME_SAMPLES = _SAMPLE_RATE // 10
 
@@ -186,11 +192,14 @@ def _quietest_rms(audio: bytes) -> float:
 def _is_silent_tail(tail: bytes, floor_rms: float) -> bool:
     """Whether *tail* holds nothing louder than the stream's noise floor.
 
-    Both tests must hold: no 100 ms of it above ``_SILENT_TAIL_RATIO`` times
-    the floor, and none above the absolute ``_SILENT_TAIL_CEILING_RMS``.
+    Nothing in it may be above the absolute ``_SILENT_TAIL_CEILING_RMS``, and
+    no 100 ms may be above ``_SILENT_TAIL_RATIO`` times the floor, unless it
+    is still below ``_SILENT_ABSOLUTE_RMS``.
     """
     loudest = float(_frame_rms(np.frombuffer(tail, dtype=np.int16), _TAIL_FRAME_SAMPLES).max())
-    return loudest <= _SILENT_TAIL_RATIO * floor_rms and loudest < _SILENT_TAIL_CEILING_RMS
+    if loudest >= _SILENT_TAIL_CEILING_RMS:
+        return False
+    return loudest <= _SILENT_TAIL_RATIO * floor_rms or loudest < _SILENT_ABSOLUTE_RMS
 
 
 def _apply_gain(audio_bytes: bytes) -> bytes:

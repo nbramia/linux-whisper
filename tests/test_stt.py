@@ -1517,6 +1517,14 @@ class TestGPUWindowedTranscription:
         [
             # Room noise only, the level of the dictation fixtures' floor.
             (lambda: _noise(0.85, amplitude=120, seed=5), False),
+            # A very quiet room (floor ~28) with a rustle at ~2.2x the floor:
+            # the ratio test alone would send it, but it is under -48 dBFS.
+            (
+                lambda: __import__("numpy").concatenate(
+                    [_noise(0.6, amplitude=50, seed=8), _noise(0.25, amplitude=110, seed=9)]
+                ),
+                False,
+            ),
             # A muted microphone delivers exact zeros.
             (lambda: _noise(0.85, amplitude=1) * 0, False),
             # A short word in the noise is above the absolute ceiling.
@@ -1530,7 +1538,7 @@ class TestGPUWindowedTranscription:
             # but above the absolute ceiling, so it is still transcribed.
             (lambda: _noise(0.85, amplitude=800, seed=7), True),
         ],
-        ids=["room-noise", "muted-zeros", "short-word", "quiet-speech"],
+        ids=["room-noise", "quiet-room-rustle", "muted-zeros", "short-word", "quiet-speech"],
     )
     def test_short_recording_with_nothing_above_the_floor_is_not_sent(
         self, monkeypatch, audio, transcribed
@@ -1649,7 +1657,16 @@ class TestGPUPreload:
         with _synthetic_gpu_workers(monkeypatch, "serve"):
             engine.preload()
             assert _wait_until(lambda: engine.is_loaded)
-            assert manual_timers == []
+            assert _wait_until(
+                lambda: not any(
+                    t.name == "whisper-gpu-preload" for t in __import__("threading").enumerate()
+                )
+            )
+            # The fixture patches threading.Timer process-wide, so a timer
+            # armed late by an earlier test's leftover engine can land in the
+            # list too; only this engine's timers count.
+            assert engine._idle_timer is None
+            assert [t for t in manual_timers if t.args and t.args[0]() is engine] == []
             engine.close()
 
     def test_failed_preload_is_logged_and_the_next_stream_retries(
