@@ -1657,7 +1657,16 @@ class TestGPUPreload:
         with _synthetic_gpu_workers(monkeypatch, "serve"):
             engine.preload()
             assert _wait_until(lambda: engine.is_loaded)
-            assert manual_timers == []
+            assert _wait_until(
+                lambda: not any(
+                    t.name == "whisper-gpu-preload" for t in __import__("threading").enumerate()
+                )
+            )
+            # The fixture patches threading.Timer process-wide, so a timer
+            # armed late by an earlier test's leftover engine can land in the
+            # list too; only this engine's timers count.
+            assert engine._idle_timer is None
+            assert [t for t in manual_timers if t.args and t.args[0]() is engine] == []
             engine.close()
 
     def test_failed_preload_is_logged_and_the_next_stream_retries(
