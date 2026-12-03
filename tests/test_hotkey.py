@@ -949,3 +949,247 @@ class TestHandleFreshness:
         a = _FakeDevice("/dev/input/event6", name="kbd", phys="usb-1", uniq="AA")
         b = _FakeDevice("/dev/input/event6", name="kbd", phys="usb-1", uniq="BB")
         assert HotkeyDaemon._device_identity(a) != HotkeyDaemon._device_identity(b)
+
+
+# ── SYN_DROPPED recovery ───────────────────────────────────────────────────
+
+
+class _SynDev:
+    """Keyboard stand-in that replays queued reads and reports a key state."""
+
+    def __init__(self, path, fd, reads=(), active=()):
+        self.path, self.fd = path, fd
+        self.name, self.phys, self.uniq = path, "", ""
+        self._reads = [list(r) for r in reads]
+        self.active = list(active)
+        self.active_calls = 0
+
+    def read(self):
+        return self._reads.pop(0) if self._reads else []
+
+    def active_keys(self):
+        self.active_calls += 1
+        return list(self.active)
+
+    def close(self):
+        pass
+
+
+def _syn(code):
+    return _make_event(ecodes.EV_SYN, code, 0)
+
+
+def _key(code, value):
+    return _make_event(ecodes.EV_KEY, code, value)
+
+
+_DROPPED = _syn(ecodes.SYN_DROPPED)
+_REPORT = _syn(ecodes.SYN_REPORT)
+
+
+def _run_until_drained(daemon, monkeypatch, keyboards=(), pointers=()):
+    import linux_whisper.hotkey as hk
+
+    devs = list(keyboards) + list(pointers)
+    monkeypatch.setattr(
+        hk,
+        "_find_input_devices",
+        lambda: [(d, False) for d in keyboards] + [(d, True) for d in pointers],
+    )
+
+    def fake_select(fds, *_args):
+        if not any(d._reads for d in devs):
+            daemon._stop_event.set()
+        return [d.fd for d in devs if d._reads], [], []
+
+    monkeypatch.setattr(hk.select, "select", fake_select)
+    daemon._run()
+
+
+class TestSynDroppedRecovery:
+    """A hotkey release lost to a kernel buffer overflow must not leave recording stuck."""
+
+    @pytest.mark.parametrize("mode", ["hold", "auto"])
+    def test_lost_release_stops_recording(self, mode, monkeypatch):
+        daemon, on_start, on_stop = _make_daemon("fn", mode)
+        now = [100.0]
+        monkeypatch.setattr("linux_whisper.hotkey.time.monotonic", lambda: now[0])
+        daemon._handle_event(_key(ecodes.KEY_FN, 1))
+        on_start.assert_called_once()
+        now[0] = 130.0  # the start callback blocked this thread for 30 s
+        # The release and later typing overflowed the buffer while blocked.
+        kbd = _SynDev(
+            "/dev/input/event0", 10, reads=[[_DROPPED, _key(ecodes.KEY_A, 0), _REPORT]]
+        )
+        _run_until_drained(daemon, monkeypatch, [kbd])
+        on_stop.assert_called_once()
+        assert daemon._recording is False
+        assert daemon._principal_held is False
+
+    def test_key_still_held_keeps_recording(self, monkeypatch):
+        daemon, on_start, on_stop = _make_daemon("fn", "hold")
+        daemon._handle_event(_key(ecodes.KEY_FN, 1))
+        kbd = _SynDev("/dev/input/event0", 10, reads=[[_DROPPED, _REPORT]], active=[ecodes.KEY_FN])
+        _run_until_drained(daemon, monkeypatch, [kbd])
+        on_stop.assert_not_called()
+        assert daemon._recording is True
+
+    def test_key_held_on_another_keyboard_keeps_recording(self, monkeypatch):
+        daemon, _, on_stop = _make_daemon("fn", "hold")
+        daemon._handle_event(_key(ecodes.KEY_FN, 1))
+        dropped = _SynDev("/dev/input/event0", 10, reads=[[_DROPPED, _REPORT]], active=[])
+        holding = _SynDev("/dev/input/event1", 11, active=[ecodes.KEY_FN])
+        _run_until_drained(daemon, monkeypatch, [dropped, holding])
+        on_stop.assert_not_called()
+
+    def test_events_before_report_are_discarded(self, monkeypatch):
+        daemon, on_start, _ = _make_daemon("fn", "hold")
+        kbd = _SynDev(
+            "/dev/input/event0",
+            10,
+            reads=[[_DROPPED, _key(ecodes.KEY_FN, 1), _key(ecodes.KEY_A, 1), _REPORT]],
+            active=[],
+        )
+        _run_until_drained(daemon, monkeypatch, [kbd])
+        on_start.assert_not_called()
+        assert daemon.input_generation == 1  # the drop, not each discarded press
+
+    def test_discarding_spans_reads_and_ends_at_report(self, monkeypatch):
+        daemon, on_start, _ = _make_daemon("fn", "hold")
+        kbd = _SynDev(
+            "/dev/input/event0",
+            10,
+            reads=[
+                [_DROPPED, _key(ecodes.KEY_A, 1)],
+                [_key(ecodes.KEY_B, 1), _REPORT, _key(ecodes.KEY_FN, 1), _REPORT],
+            ],
+            active=[],
+        )
+        _run_until_drained(daemon, monkeypatch, [kbd])
+        assert kbd.active_calls == 1
+        on_start.assert_called_once()  # the press after the report is real
+        assert daemon.input_generation == 1
+
+    def test_missed_press_never_starts_recording(self, monkeypatch):
+        daemon, on_start, on_stop = _make_daemon("fn", "hold")
+        kbd = _SynDev(
+            "/dev/input/event0",
+            10,
+            reads=[[_DROPPED, _REPORT], [_key(ecodes.KEY_FN, 0), _REPORT]],
+            active=[ecodes.KEY_FN],
+        )
+        _run_until_drained(daemon, monkeypatch, [kbd])
+        on_start.assert_not_called()
+        on_stop.assert_not_called()
+
+    def test_double_tap_toggle_survives_resync(self, monkeypatch):
+        daemon, _, on_stop = _make_daemon("fn", "auto")
+        daemon._recording = True
+        daemon._in_toggle_mode = True
+        daemon._principal_held = True
+        kbd = _SynDev("/dev/input/event0", 10, reads=[[_DROPPED, _REPORT]], active=[])
+        _run_until_drained(daemon, monkeypatch, [kbd])
+        on_stop.assert_not_called()
+        assert daemon._recording is True
+
+    def test_toggle_mode_ignores_lost_release(self, monkeypatch):
+        daemon, _, on_stop = _make_daemon("fn", "toggle")
+        daemon._handle_event(_key(ecodes.KEY_FN, 1))
+        kbd = _SynDev("/dev/input/event0", 10, reads=[[_DROPPED, _REPORT]], active=[])
+        _run_until_drained(daemon, monkeypatch, [kbd])
+        on_stop.assert_not_called()
+        assert daemon._recording is True
+
+    def test_lost_modifier_release_stops_combo(self, monkeypatch):
+        daemon, on_start, on_stop = _make_daemon("ctrl+e", "hold")
+        daemon._handle_event(_key(ecodes.KEY_LEFTCTRL, 1))
+        daemon._handle_event(_key(ecodes.KEY_E, 1))
+        on_start.assert_called_once()
+        kbd = _SynDev(
+            "/dev/input/event0", 10, reads=[[_DROPPED, _REPORT]], active=[ecodes.KEY_E]
+        )
+        _run_until_drained(daemon, monkeypatch, [kbd])
+        on_stop.assert_called_once()
+        assert daemon._held_modifiers == set()
+
+    def test_right_modifier_counts_as_held(self, monkeypatch):
+        daemon, _, on_stop = _make_daemon("ctrl+e", "hold")
+        daemon._handle_event(_key(ecodes.KEY_LEFTCTRL, 1))
+        daemon._handle_event(_key(ecodes.KEY_E, 1))
+        kbd = _SynDev(
+            "/dev/input/event0",
+            10,
+            reads=[[_DROPPED, _REPORT]],
+            active=[ecodes.KEY_RIGHTCTRL, ecodes.KEY_E],
+        )
+        _run_until_drained(daemon, monkeypatch, [kbd])
+        on_stop.assert_not_called()
+        assert daemon._held_modifiers == {ecodes.KEY_LEFTCTRL}
+
+    def test_pointer_drop_does_not_resync(self, monkeypatch):
+        daemon, _, on_stop = _make_daemon("fn", "hold")
+        daemon._handle_event(_key(ecodes.KEY_FN, 1))
+        kbd = _SynDev("/dev/input/event0", 10, active=[])
+        mouse = _SynDev(
+            "/dev/input/event1", 11, reads=[[_DROPPED, _key(ecodes.BTN_LEFT, 1), _REPORT]]
+        )
+        _run_until_drained(daemon, monkeypatch, [kbd], [mouse])
+        assert kbd.active_calls == 0
+        on_stop.assert_not_called()
+        assert daemon.input_generation == 1
+
+    def test_unreadable_keyboard_is_skipped(self, monkeypatch):
+        daemon, _, on_stop = _make_daemon("fn", "hold")
+        daemon._handle_event(_key(ecodes.KEY_FN, 1))
+
+        class _Gone(_SynDev):
+            def active_keys(self):
+                raise OSError("gone")
+
+        kbd = _SynDev("/dev/input/event0", 10, reads=[[_DROPPED, _REPORT]], active=[])
+        _run_until_drained(daemon, monkeypatch, [kbd, _Gone("/dev/input/event1", 11)])
+        on_stop.assert_called_once()
+
+    def test_report_without_drop_does_nothing(self, monkeypatch):
+        daemon, _, on_stop = _make_daemon("fn", "hold")
+        daemon._handle_event(_key(ecodes.KEY_FN, 1))
+        kbd = _SynDev("/dev/input/event0", 10, reads=[[_REPORT, _REPORT]], active=[])
+        _run_until_drained(daemon, monkeypatch, [kbd])
+        assert kbd.active_calls == 0
+        on_stop.assert_not_called()
+
+    def test_repeated_drops_count_once_until_report(self, monkeypatch):
+        daemon, _, _ = _make_daemon("fn", "hold")
+        kbd = _SynDev("/dev/input/event0", 10, reads=[[_DROPPED, _DROPPED, _REPORT]], active=[])
+        _run_until_drained(daemon, monkeypatch, [kbd])
+        assert daemon.input_generation == 1
+
+    def test_replaced_device_does_not_inherit_discarding(self, monkeypatch):
+        import linux_whisper.hotkey as hk
+
+        daemon, on_start, _ = _make_daemon("fn", "hold")
+        old = _SynDev("/dev/input/event0", 10, reads=[[_DROPPED]], active=[])
+        new = _SynDev("/dev/input/event0", 11, reads=[[_key(ecodes.KEY_FN, 1), _REPORT]])
+        scans = iter([[(old, False)], [(new, False)]])
+        current = {"devs": [old]}
+
+        def fake_rescan(devices, pointer_paths):
+            found = next(scans, None)
+            if found is not None:
+                devices.clear()
+                devices.update({d.path: d for d, _ in found})
+                current["devs"] = [d for d, _ in found]
+
+        monkeypatch.setattr(daemon, "_rescan_devices", fake_rescan)
+        monkeypatch.setattr(hk, "_DEVICE_POLL_INTERVAL", 0.0)
+
+        def fake_select(fds, *_args):
+            devs = current["devs"]
+            if not any(d._reads for d in devs) and not old._reads:
+                daemon._stop_event.set()
+            return [d.fd for d in devs if d._reads], [], []
+
+        monkeypatch.setattr(hk.select, "select", fake_select)
+        daemon._run()
+        on_start.assert_called_once()  # the new device's press is not discarded
+        assert new.active_calls == 0

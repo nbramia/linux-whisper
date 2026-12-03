@@ -72,6 +72,12 @@ _MODIFIER_PAIRS: Final[dict[int, int]] = {
 }
 
 
+# Normalized modifier codes the daemon tracks as held.
+_TRACKED_MODIFIERS: Final[frozenset[int]] = frozenset(
+    {ecodes.KEY_LEFTCTRL, ecodes.KEY_LEFTSHIFT, ecodes.KEY_LEFTALT, ecodes.KEY_LEFTMETA}
+)
+
+
 def _normalize_modifier(code: int) -> int:
     """Map right-hand modifiers to their left-hand canonical form."""
     return _MODIFIER_PAIRS.get(code, code)
@@ -317,6 +323,8 @@ class HotkeyDaemon:
         """Main loop executed in the daemon thread."""
         devices: dict[str, InputDevice] = {}
         pointer_paths: set[str] = set()
+        # Devices whose events are being discarded after a SYN_DROPPED.
+        discarding: set[str] = set()
         last_scan: float = 0.0
 
         try:
@@ -324,7 +332,12 @@ class HotkeyDaemon:
                 # Periodic device rescan.
                 now = time.monotonic()
                 if now - last_scan >= _DEVICE_POLL_INTERVAL:
+                    before = {path: devices.get(path) for path in discarding}
                     self._rescan_devices(devices, pointer_paths)
+                    # A removed or replaced device's discard state is stale.
+                    discarding.intersection_update(
+                        path for path, dev in before.items() if devices.get(path) is dev
+                    )
                     last_scan = now
 
                 if not devices:
@@ -347,17 +360,18 @@ class HotkeyDaemon:
                     dev = fds.get(fd)
                     if dev is None:
                         continue
-                    handle = (
-                        self._handle_pointer_event
-                        if dev.path in pointer_paths
-                        else self._handle_event
-                    )
+                    is_pointer = dev.path in pointer_paths
+                    handle = self._handle_pointer_event if is_pointer else self._handle_event
                     try:
                         for event in dev.read():
-                            handle(event)
+                            if event.type == ecodes.EV_SYN:
+                                self._handle_syn(event, dev, devices, pointer_paths, discarding)
+                            elif dev.path not in discarding:
+                                handle(event)
                     except OSError:
                         # Device disconnected.
                         logger.info("Device disconnected: %s", dev.path)
+                        discarding.discard(dev.path)
                         self._close_device(devices, dev.path)
                         last_scan = 0.0  # trigger immediate rescan
         except Exception:
@@ -488,6 +502,82 @@ class HotkeyDaemon:
 
     # -- event handling -----------------------------------------------------
 
+    def _handle_syn(
+        self,
+        event: InputEvent,
+        dev: InputDevice,
+        devices: dict[str, InputDevice],
+        pointer_paths: set[str],
+        discarding: set[str],
+    ) -> None:
+        """Recover from events the kernel dropped for *dev*.
+
+        When this thread stops reading for long enough (``on_start_recording``
+        can block it for half a minute while the STT model loads), the
+        device's kernel buffer overflows. The kernel then discards the queued
+        events and sends ``SYN_DROPPED`` in their place, and the hotkey's
+        release can be among them; the recording would then never stop. Per
+        the evdev protocol, events up to the next ``SYN_REPORT`` are
+        incomplete and are discarded too, and the key state is read back from
+        the device after it. Dropped events from any device count as one
+        ``input_generation`` step.
+        """
+        if event.code == ecodes.SYN_DROPPED:
+            if dev.path not in discarding:
+                logger.warning("Kernel dropped input events from %s", dev.path)
+                # The lost events may include typing or clicks; count them as
+                # input so the next dictation does not assume the caret stayed.
+                self.input_generation += 1
+            discarding.add(dev.path)
+        elif event.code == ecodes.SYN_REPORT and dev.path in discarding:
+            discarding.discard(dev.path)
+            if dev.path not in pointer_paths:
+                self._resync_key_state(devices, pointer_paths)
+
+    def _resync_key_state(
+        self, devices: dict[str, InputDevice], pointer_paths: set[str]
+    ) -> None:
+        """Reconcile tracked key state with what the keyboards report now.
+
+        Reads every keyboard, not just the one that dropped events, because
+        the hotkey and its modifiers can be held on different keyboards. A
+        missed release is replayed, which stops a hold-to-talk recording. A
+        missed press is only recorded as held: it never starts a recording.
+        """
+        active: set[int] = set()
+        for path, kbd in devices.items():
+            if path in pointer_paths:
+                continue
+            try:
+                active.update(kbd.active_keys())
+            except OSError:
+                logger.debug("Cannot read key state of %s", path, exc_info=True)
+
+        held = {_normalize_modifier(code) for code in active} & _TRACKED_MODIFIERS
+        released = self._held_modifiers - held
+        self._held_modifiers = held
+        principal_down = self._combo.key in active
+        logger.info(
+            "Resynced key state: hotkey %s, recording=%s",
+            "down" if principal_down else "up",
+            self._recording,
+        )
+
+        if self._principal_held and not principal_down:
+            self._principal_held = False
+            if self._recording:
+                self._on_key_up()
+        elif principal_down:
+            self._principal_held = True
+
+        if (
+            released & self._combo.modifiers
+            and self._mode in ("hold", "auto")
+            and self._recording
+            and not self._in_toggle_mode
+        ):
+            self._fire_stop()
+
     def _handle_pointer_event(self, event: InputEvent) -> None:
         """Count any button press from a pointer device; nothing else.
 
@@ -509,12 +599,7 @@ class HotkeyDaemon:
         normalized = _normalize_modifier(code)
 
         # Track modifier state.
-        is_modifier = normalized in (
-            ecodes.KEY_LEFTCTRL,
-            ecodes.KEY_LEFTSHIFT,
-            ecodes.KEY_LEFTALT,
-            ecodes.KEY_LEFTMETA,
-        )
+        is_modifier = normalized in _TRACKED_MODIFIERS
 
         if is_modifier:
             if value in (1, 2):  # down or repeat
