@@ -60,7 +60,10 @@ _evdev_stub = sys.modules.get("evdev")
 if isinstance(_evdev_stub, MagicMock):
     # Create a proper ecodes sub-attribute with real integer constants
     ecodes = types.SimpleNamespace(
+        EV_SYN=0,
         EV_KEY=1,
+        SYN_REPORT=0,
+        SYN_DROPPED=3,
         KEY_LEFTCTRL=29,
         KEY_RIGHTCTRL=97,
         KEY_LEFTSHIFT=42,
