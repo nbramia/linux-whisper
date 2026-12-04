@@ -55,9 +55,9 @@ The end-to-end pipeline has 6 stages. Each stage has a latency budget:
 | 4d | Number/date formatting | < 1ms | < 1ms | Rule-based spoken-form conversion |
 | 4c | Self-correction + grammar | **~150ms** | ~370ms | Qwen3-4B-Instruct-2507 Q4_K_M (GPU), only when needed |
 | -- | Focused app detection | < 10ms | < 10ms | xdotool/swaymsg/hyprctl subprocess |
-| 5 | Text injection | **~110ms** | ~110ms | ydotool: 60ms virtual-keyboard start + ~0.4ms per character (110-char sentence); xdotool/wtype/clipboard |
-| **Total (simple)** | | **~450ms** | ~2.7s | **No self-corrections detected**, 110-character sentence |
-| **Total (complex)** | | **~600ms** | ~3.0s | **Self-corrections present → LLM invoked** |
+| 5 | Text injection | **~45ms** | ~45ms | Persistent virtual keyboard: ~0.4ms per character (110-char sentence); xdotool/wtype/clipboard |
+| **Total (simple)** | | **~385ms** | ~2.6s | **No self-corrections detected**, 110-character sentence |
+| **Total (complex)** | | **~535ms** | ~2.9s | **Self-corrections present → LLM invoked** |
 
 Stage 3 (STT) receives audio while recording: the app feeds each 36 ms chunk to the engine as it arrives, after the pre-roll fed at recording start. The default backend is **whisper.cpp large-v3-turbo** with ROCm GPU acceleration via ggml's HIP backend, running in a **separate subprocess** to avoid a shared-library conflict with onnxruntime (both link `libamdhip64`). The `WhisperGPUEngine` spawns a worker process that loads pywhispercpp, communicates via deadline-bounded stdin/stdout frames, and stays warm between transcriptions — until it has been idle (no stream in progress, no transcription) for `stt.gpu_idle_unload_s` seconds, 20 minutes by default. It is then stopped through the normal shutdown path, so its ~4GB of VRAM and one of the GPU's eight hardware SDMA queues go back to other GPU jobs (each of the three resident engines — the dictation app and two voice relays — otherwise pins a queue forever, starving nightly embedding jobs). `start_stream` cancels the countdown and `finalize`/`reset` restart it, so a stream is never unloaded mid-recording; the next stream after an unload starts a fresh worker through the normal replacement path, adding the model load to that one dictation: about 4 s on an idle GPU, but loads of 14–31 s have been measured on this machine. To keep that load out of the first dictation after a start, the app calls the engine's optional `preload()` once it is ready (and after a backend switch). That loads the worker on a background thread and then starts the idle countdown. Only after that does the stage 4c LLM preload start, chained through `preload(then=...)`. A llama.cpp load running alongside the worker's startup handshake made the preload thread vanish mid-`select()` on this machine, leaving the engine lock held, so every later dictation blocked. Never load the two at once. A stream started during that load waits for it rather than starting a second worker, and a failed preload is logged and retried by the first stream. That load runs inside `start_stream` on the hotkey thread, so the hotkey daemon stops reading input while it waits (see the Hotkey Daemon section). One lock guards the worker handle against the timer thread but is released during inference, so a hotkey-thread `start_stream` never waits behind a transcription, and an in-flight transcription blocks unloading just as an open stream does. The timer holds only a weak reference so a discarded engine is still collected. `0` disables unloading. A startup, IPC, protocol, malformed-success payload, or inference failure kills and reaps the process before a later stream starts a replacement, while a completed recognition with no segments remains a normal silence result. Successful frames must reproduce the worker's joined segment text and must have finite, non-negative, ordered timings; an end time (or start time) beyond the measured clip is clamped to the clip duration, because whisper.cpp predicts it on silence-padded audio, and the transcription is kept. On systems without ROCm, it falls back to CPU automatically.
 
@@ -499,12 +499,16 @@ xdotool type --clearmodifiers -- "$text"
 
 Wayland's security model intentionally prevents applications from synthesizing input events in other windows. Two approaches:
 
-**Option A: `ydotool`** (the default on GNOME and KDE Wayland)
-- Creates a virtual input device via `/dev/uinput`; the user must be in the `input` group
+**Option A: persistent virtual keyboard, with `ydotool` as its fallback** (the default on GNOME and KDE Wayland)
+- The `ydotool` injector creates one uinput keyboard (python-evdev) at startup and types every dictation through it, with a US key layout; the user must be in the `input` group
 - Works across all Wayland compositors
-- Runs without the `ydotoold` daemon. The daemon in ydotool 1.0 is not used: it delivers each key event as a datagram and drops most of them at any delay short enough to be useful
+- Text with a character outside a US layout (`é`, `—`), or a session where `/dev/uinput` cannot be opened, goes through `ydotool type` instead. The `ydotoold` daemon is not used: in ydotool 1.0 it delivers each key event as a datagram and drops most of them at any delay short enough to be useful
 
-Typing delays: Ubuntu's ydotool 0.1.8 without `ydotoold` creates a fresh virtual keyboard per call, so the injector always passes `--delay 60` (start delay; the compositor needs about 50 ms to register the device, and lower values drop the first characters) and `--key-delay <typing_delay>` (ms per character). `typing_delay: 0` measured clean (no lost or reordered characters) for 350 characters in GTK, VTE and Chromium, in about 0.17 s. Raise `typing_delay` to 1 if an application drops characters.
+Why a persistent keyboard: Ubuntu's ydotool 0.1.8 without `ydotoold` creates a fresh virtual keyboard per call and types after a fixed start delay (`--delay 60`). When the compositor has not opened the new device by then, the whole dictation is lost while the app logs it as injected. Idle, a 10 ms delay typed 0 of 15 sentences, 25 ms 2 of 15, 40 ms 14 of 15 and 60 ms 40 of 40; during real dictations, with GNOME busier, 60 ms lost about 1 in 10. A keyboard opened at startup has no such race. The first dictation within 0.5 s of startup waits out the remainder of that half second.
+
+The keyboard's name contains `XWayKeyz (virtual)`, the marker Toshy (xwaykeyz) gives its own output device. Toshy grabs every other keyboard-like device as it appears, and text typed through it came out garbled and slow. The name also contains `ydotool`, so the hotkey daemon skips it and the app's own typing never counts as user input (see Spacing below).
+
+Typing delays: characters are at least 0.3 ms apart, which keeps the pace at ydotool's own (~0.4 ms a character, ~45 ms for 110 characters); unpaced, a busy client can be outrun. `typing_delay` (ms per character) raises the gap and is passed to `ydotool type` as `--key-delay` on the fallback path. `typing_delay: 0` typed 60 of 60 punctuation-heavy sentences exactly in GTK. Raise it to 1 if an application drops characters.
 
 **Option B: `wtype`** (wlroots compositors only: Sway, Hyprland, etc.)
 - Uses `wlr-virtual-keyboard-unstable-v1` protocol
@@ -516,7 +520,7 @@ Typing delays: Ubuntu's ydotool 0.1.8 without `ydotoold` creates a fresh virtual
 - Simulate `Ctrl+V` via `ydotool`
 - Works everywhere but clobbers the user's clipboard (mitigated by saving/restoring)
 
-**Strategy:** Detect the display server and compositor at startup. Use `wtype` if available (wlroots), fall back to `ydotool`, with clipboard injection as a last resort.
+**Strategy:** Detect the display server and compositor at startup. Use `wtype` if available (wlroots), fall back to the persistent keyboard / `ydotool`, with clipboard injection as a last resort.
 
 ### Spacing Between Successive Dictations
 

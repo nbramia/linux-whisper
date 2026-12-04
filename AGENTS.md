@@ -143,9 +143,9 @@ Referenced during planning to assess whether a change is safe.
 | 4b. Punctuation | < 15ms | < 15ms |
 | 4d. Number/date formatting | < 1ms | < 1ms |
 | 4c. LLM correction (conditional) | ~150ms | ~370ms |
-| 5. Text injection (ydotool, 110 chars) | ~110ms (60ms device start + ~0.4ms/char) | same |
-| **Total (simple, 110 chars)** | **~450ms** | **~2.7s** |
-| **Total (with LLM)** | **~600ms** | **~3.0s** |
+| 5. Text injection (persistent keyboard, 110 chars) | ~45ms (~0.4ms/char) | same |
+| **Total (simple, 110 chars)** | **~385ms** | **~2.6s** |
+| **Total (with LLM)** | **~535ms** | **~2.9s** |
 
 The default STT backend is whisper.cpp large-v3-turbo on the ROCm GPU, in a subprocess worker (the pywhispercpp/onnxruntime `libamdhip64` conflict is why). The worker is stopped after `stt.gpu_idle_unload_s` idle seconds (default 1200, `0` = never) to free its VRAM and SDMA queue, so the first dictation after a long idle pays a model reload (the app also preloads the worker in the background at startup, so this rarely hits the first dictation after a start; the LLM preload is chained after it, because a llama.cpp load that overlaps the worker's startup handshake wedged the engine lock in testing): ~4s on an idle GPU, measured up to 31s on the development machine, blocking the hotkey thread throughout (the daemon recovers from the input events the kernel drops meanwhile by resyncing key state on `SYN_DROPPED`). The app feeds audio to the engine during recording, and the GPU engine transcribes each completed 30 s window (cut at the quietest 200 ms of its last 5 s) on a background thread while the user is still speaking, applying gain control per window. Only the tail is left at release, so dictations over 30 s finish in about the time of one window (~0.25 s in `finalize` for 65-83 s, against ~1.2 s for one whole-recording request). A tail with nothing above the noise floor is skipped, because whisper hallucinates on silence; so is a whole recording under one window, which would otherwise type "Thank you." for a muted microphone or an empty tap. The stage 4c LLM is preloaded in the background when the app is ready and released after `polish.llm_idle_unload_s` idle seconds (default 1200, `0` = never); each recording start reloads it in the background, so the 4c budget below assumes a warm model. The self-correction detector in `polish/disfluency.py` gates that stage: keep the benchmark's `llm_invocations` equal to its `self-correction` fixture count.
 
@@ -166,5 +166,5 @@ The default STT backend is whisper.cpp large-v3-turbo on the ROCm GPU, in a subp
 | `polish/llm.py` | Qwen3 4B via llama-cpp, ROCm GPU offload, context-aware prompts |
 | `focus.py` | Focused app detection (X11/Sway/Hyprland) for tone adaptation |
 | `snippets.py` | Voice snippet matching — fuzzy, bypasses polish pipeline |
-| `inject/injector.py` | Display server detection, 4 injection backends, `leading_space` rule for successive dictations |
+| `inject/injector.py` | Display server detection, 4 injection backends (Wayland types through one virtual keyboard kept open from startup, named so Toshy does not grab it), `leading_space` rule for successive dictations |
 | `overlay.py` | GTK3 (via XWayland) floating recording pill — primary recording indicator, on the primary monitor under Wayland (XWayland's pointer position is stale there), never takes focus, click-through; three looks: recording, amber "loading model", blue "transcribing" |

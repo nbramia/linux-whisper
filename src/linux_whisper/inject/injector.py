@@ -15,6 +15,8 @@ import asyncio
 import logging
 import os
 import shutil
+import threading
+import time
 from abc import ABC, abstractmethod
 from enum import Enum
 from typing import TYPE_CHECKING
@@ -202,21 +204,135 @@ class WtypeInjector(TextInjector):
 # ---------------------------------------------------------------------------
 
 
-# Measured minimum is 50 ms for the compositor to register the new uinput
-# device; 60 leaves margin. Lower values drop the first characters.
+# ydotool 0.1.8 (no daemon) creates a fresh uinput keyboard for every call and
+# types after this fixed wait.  When the compositor has not opened the new
+# device by then, every key is lost (10 ms: 0/15 typed, 40 ms: 14/15 when idle),
+# and during a dictation it is busy enough that 60 ms misses about 1 time in 10.
+# It is used only when the persistent keyboard below is unavailable.
 _YDOTOOL_START_DELAY_MS = 60
+
+# The persistent keyboard's name.  "XWayKeyz (virtual)" is the marker Toshy
+# (xwaykeyz) uses for its own output device: it grabs every other keyboard-like
+# device, and keys typed through it come out garbled and slow.  "ydotool" is
+# the hotkey daemon's marker for the app's own typing, so it never counts as
+# user input.
+_KEYBOARD_NAME = "linux-whisper ydotool keyboard (XWayKeyz (virtual) opt-out)"
+
+# Time for the compositor to open a just-created keyboard.  It is created at
+# startup, so this only matters for a dictation in the first half second.
+_KEYBOARD_SETTLE_S = 0.5
+
+# Minimum gap between characters, so typing is never faster than ydotool's own
+# pace (about 0.4 ms a character).  Unpaced it is about 0.03 ms, which can
+# outrun a busy client's Wayland connection.
+_MIN_KEY_GAP_S = 0.0003
+
+# Each key of a US layout that is not a letter: (key name, plain, shifted).
+_US_SYMBOL_KEYS: tuple[tuple[str, str, str], ...] = (
+    ("GRAVE", "`", "~"), ("1", "1", "!"), ("2", "2", "@"), ("3", "3", "#"),
+    ("4", "4", "$"), ("5", "5", "%"), ("6", "6", "^"), ("7", "7", "&"),
+    ("8", "8", "*"), ("9", "9", "("), ("0", "0", ")"), ("MINUS", "-", "_"),
+    ("EQUAL", "=", "+"), ("LEFTBRACE", "[", "{"), ("RIGHTBRACE", "]", "}"),
+    ("BACKSLASH", "\\", "|"), ("SEMICOLON", ";", ":"), ("APOSTROPHE", "'", '"'),
+    ("COMMA", ",", "<"), ("DOT", ".", ">"), ("SLASH", "/", "?"),
+)
+
+
+def _us_keymap() -> dict[str, tuple[str, bool]]:
+    """Map each typeable character to (evdev key name, needs shift)."""
+    keymap = {" ": ("SPACE", False), "\n": ("ENTER", False), "\t": ("TAB", False)}
+    for letter in "abcdefghijklmnopqrstuvwxyz":
+        keymap[letter] = (letter.upper(), False)
+        keymap[letter.upper()] = (letter.upper(), True)
+    for name, plain, shifted in _US_SYMBOL_KEYS:
+        keymap[plain] = (name, False)
+        keymap[shifted] = (name, True)
+    return keymap
+
+
+_US_KEYMAP: dict[str, tuple[str, bool]] = _us_keymap()
+
+
+class VirtualKeyboard:
+    """One uinput keyboard, created once and kept for the app's lifetime.
+
+    Typing through a long-lived device removes ydotool's per-call race with the
+    compositor: the device is opened long before the first dictation.  Keys
+    are mapped for a US layout, as ydotool's are.
+    """
+
+    def __init__(self) -> None:
+        from evdev import UInput, ecodes
+
+        self._ecodes = ecodes
+        self._codes = {ch: (getattr(ecodes, "KEY_" + name), shift)
+                       for ch, (name, shift) in _US_KEYMAP.items()}
+        keys = sorted({code for code, _ in self._codes.values()} | {ecodes.KEY_LEFTSHIFT})
+        self._uinput = UInput({ecodes.EV_KEY: keys}, name=_KEYBOARD_NAME)
+        self._created = time.monotonic()
+        self._lock = threading.Lock()
+
+    @classmethod
+    def open(cls) -> VirtualKeyboard | None:
+        """Create the keyboard, or return ``None`` when uinput is unusable."""
+        try:
+            keyboard = cls()
+        except (ImportError, OSError) as exc:
+            logger.warning("Persistent typing keyboard unavailable (%s); "
+                           "using a ydotool call per dictation", exc)
+            return None
+        logger.info("Persistent typing keyboard ready: %s", keyboard._uinput.device.path)
+        return keyboard
+
+    @staticmethod
+    def can_type(text: str) -> bool:
+        return all(ch in _US_KEYMAP for ch in text)
+
+    def type(self, text: str, key_delay_ms: int) -> None:
+        """Type *text* (every character must pass ``can_type``).  Blocking."""
+        e = self._ecodes
+        with self._lock:
+            wait = _KEYBOARD_SETTLE_S - (time.monotonic() - self._created)
+            if wait > 0:
+                time.sleep(wait)
+            for ch in text:
+                code, shift = self._codes[ch]
+                if shift:
+                    self._uinput.write(e.EV_KEY, e.KEY_LEFTSHIFT, 1)
+                self._uinput.write(e.EV_KEY, code, 1)
+                self._uinput.syn()
+                self._uinput.write(e.EV_KEY, code, 0)
+                if shift:
+                    self._uinput.write(e.EV_KEY, e.KEY_LEFTSHIFT, 0)
+                self._uinput.syn()
+                time.sleep(max(key_delay_ms / 1000, _MIN_KEY_GAP_S))
+
+    def close(self) -> None:
+        self._uinput.close()
 
 
 class YdotoolInjector(TextInjector):
-    """Inject text via ``ydotool type`` on any Wayland session.
+    """Type text on any Wayland session through a persistent virtual keyboard.
 
-    Works with or without the ``ydotoold`` daemon. Without it (Ubuntu's 0.1.8),
-    every call creates a fresh virtual keyboard, so the start delay is required.
+    Text the keyboard cannot type (characters outside a US layout), or a
+    session where uinput is unusable, goes through ``ydotool type`` instead,
+    with or without the ``ydotoold`` daemon.
     """
 
     name = "ydotool"
 
+    def __init__(self, config: InjectConfig, keyboard: VirtualKeyboard | None = None) -> None:
+        super().__init__(config)
+        self._keyboard = keyboard
+
     async def inject(self, text: str) -> bool:
+        if self._keyboard is not None and self._keyboard.can_type(text):
+            try:
+                await asyncio.to_thread(self._keyboard.type, text, self.config.typing_delay)
+            except OSError as exc:
+                logger.error("Persistent keyboard failed: %s", exc)
+                return False
+            return True
         cmd: list[str] = [
             "ydotool",
             "type",
@@ -381,7 +497,7 @@ def _build_explicit(config: InjectConfig, display: DisplayServer) -> TextInjecto
             logger.warning("wtype not found, falling back to clipboard")
         case "ydotool":
             if shutil.which("ydotool"):
-                return YdotoolInjector(config)
+                return YdotoolInjector(config, VirtualKeyboard.open())
             logger.warning("ydotool not found, falling back to clipboard")
         case "clipboard":
             return ClipboardInjector(config, display)
@@ -407,7 +523,7 @@ def _auto_wayland(config: InjectConfig, display: DisplayServer) -> TextInjector:
         return WtypeInjector(config)
     if shutil.which("ydotool"):
         logger.info("Selected injector: ydotool (Wayland)")
-        return YdotoolInjector(config)
+        return YdotoolInjector(config, VirtualKeyboard.open())
     logger.info("No typing tool found, falling back to clipboard (Wayland)")
     return ClipboardInjector(config, display)
 
@@ -422,6 +538,6 @@ def _auto_unknown(config: InjectConfig, display: DisplayServer) -> TextInjector:
         return WtypeInjector(config)
     if shutil.which("ydotool"):
         logger.info("Selected injector: ydotool (unknown display)")
-        return YdotoolInjector(config)
+        return YdotoolInjector(config, VirtualKeyboard.open())
     logger.info("Falling back to clipboard (unknown display)")
     return ClipboardInjector(config, display)
