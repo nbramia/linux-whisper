@@ -4,7 +4,7 @@ Local voice dictation for Linux. Press a hotkey, speak naturally with filler wor
 
 ## How It Works
 
-1. **Press the hotkey** (default: `Fn`). In auto mode, the system detects your intent: hold > 300ms for hold-to-talk, double-tap for toggle mode. A 750ms pre-roll buffer captures audio from *before* the keypress so the first syllable is never lost.
+1. **Press the hotkey** (default: `Fn`). In auto mode, the system detects your intent: hold > 300ms for hold-to-talk, double-tap for toggle mode. A 1 s pre-roll buffer captures audio from *before* the keypress so the first syllable is never lost.
 2. **Speak naturally.** Say "um", repeat yourself, change your mind mid-sentence. Silero VAD v6 monitors speech in real time. The tray icon and floating overlay show when speech is detected.
 3. **Release the hotkey.** Audio goes through a 6-stage pipeline: STT transcription (whisper.cpp with GPU acceleration), then a four-stage polish pipeline that removes filler words, adds punctuation, formats numbers/dates, and conditionally invokes a local LLM to resolve self-corrections.
 4. **Text appears at the cursor** in whatever application is focused, via xdotool (X11), wtype (wlroots), ydotool (any Wayland), or clipboard fallback.
@@ -21,7 +21,7 @@ Local voice dictation for Linux. Press a hotkey, speak naturally with filler wor
 - **Multiple STT backends**: whisper.cpp (default, GPU), Parakeet TDT v3 (CPU ONNX, faster but weaker on dictation), faster-whisper (CTranslate2, CPU), Moonshine v2 (ONNX, streaming)
 - **Hot-swappable models** from the system tray menu with automatic config persistence
 - **Four-stage polish pipeline**: BERT disfluency removal, ELECTRA/rule-based punctuation, spoken-form formatting, conditional LLM correction
-- **Pre-roll buffer** (750ms) captures audio before the hotkey press
+- **Pre-roll buffer** (1 s) captures audio before the hotkey press
 - **Text injection** auto-detects display server and compositor, types at about 0.4 ms per character (a 350-character paragraph lands in under 0.2 s), and puts one space between successive dictations typed into the same spot
 - **Long dictations finish as fast as short ones**: each completed 30-second window is transcribed while you are still speaking, so only the last window remains after release
 - **No stalls**: the LLM is loaded in the background at startup and released when idle, and whisper's timestamp overruns are clamped instead of failing the dictation
@@ -289,7 +289,7 @@ Two things make this hard to diagnose, and both are worth knowing:
   the app can see. evdev timestamps come from the *virtual* device and are
   stamped when the remapper replays the event, so even
   "kernel timestamp → handler" reads as sub-millisecond.
-- **The pre-roll hides half the symptom.** Stage 2 keeps 0.75s of audio from
+- **The pre-roll hides half the symptom.** Stage 2 keeps 1 s of audio from
   *before* the keypress, so a late start still captures your opening words.
   Recording feels responsive while the visual indicator is plainly late,
   which misdirects the search toward the overlay.
@@ -307,6 +307,14 @@ python3 -c "import evdev; [print(d.path, repr(d.name)) for d in map(evdev.InputD
 systemctl --user stop toshy-config.service
 systemctl --user start toshy-config.service
 ```
+
+**Or shorten the remapper's hold.** Toshy's is `suspend` in the `timeouts(...)`
+block of `~/.config/toshy/toshy_config.py` (inside the `keymapper_api` slice,
+so it survives upgrades). The development machine keeps `fn` with
+`suspend = 0.2`, which puts the press 0.2 s behind the key, inside the 1 s
+pre-roll. A hold shorter than `suspend` reaches the app only on release, as a
+tap. Restart `toshy-config.service` with `XDG_SESSION_TYPE=wayland` in the
+systemd user environment, or it starts without window context.
 
 **Prefer a non-modifier key for the hotkey.** `capslock`, a function key, or
 a modifier *combo* (e.g. `super+space`) all resolve immediately; a bare
@@ -475,7 +483,7 @@ See [AGENTS.md](AGENTS.md) for the agent operating rules and [.claude/skills/](.
 
 **Why hybrid polish instead of a single LLM.** A single generative LLM would pay 300-500ms latency on every utterance, even trivial ones. Filler removal and punctuation are sequence-labeling tasks where encoder models are faster, deterministic, and cannot hallucinate. The LLM only activates for the ~20% of utterances containing self-corrections, saving latency and RAM for the common case.
 
-**Why pre-roll buffer.** Users often start speaking the instant they press the hotkey, or even slightly before. The ring buffer continuously captures audio, and the 750ms pre-roll is fed into the STT engine at recording start. Without this, the first word is consistently clipped.
+**Why pre-roll buffer.** Users often start speaking the instant they press the hotkey, or even slightly before. The ring buffer continuously captures audio, and the 1 s pre-roll is fed into the STT engine at recording start. Without this, the first word is consistently clipped.
 
 **Why evdev for hotkeys.** Alternatives like pynput are X11-only. The keyboard library requires root. D-Bus global shortcut portals are desktop-specific. evdev reads directly from `/dev/input/event*` and works universally on X11 and Wayland with only `input` group membership.
 

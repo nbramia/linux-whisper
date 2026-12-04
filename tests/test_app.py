@@ -1799,3 +1799,18 @@ class TestSTTPreloadWiring:
             await self._app(stt, polish).run()
         assert any("background" in r.getMessage() for r in caplog.records)
         polish.preload_llm.assert_called_once_with()
+
+
+class TestPreRoll:
+    def test_recording_start_feeds_one_second_of_pre_press_audio(self):
+        """The pre-roll covers a remapper's hold on a modifier hotkey (Toshy
+        holds fn 0.2 s on the development machine) plus speech that starts a
+        beat before the press; all of it reaches the engine first."""
+        app = _recording_start_app(_LoadingSTT([], loaded=True), [])
+        pre = np.full(16000, 0.25, dtype=np.float32)
+        app._audio.get_pre_roll.return_value = pre
+        fed: list[bytes] = []
+        app._stt.feed_audio = fed.append
+        app._on_recording_start()
+        app._audio.get_pre_roll.assert_called_once_with(1.0)
+        assert len(fed) == 1 and len(fed[0]) == 2 * len(pre)

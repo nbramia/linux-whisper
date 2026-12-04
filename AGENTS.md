@@ -118,13 +118,17 @@ hotkey then gets held while the remapper disambiguates a possible combo.
 On the development machine this put `fn` about a second behind the keypress.
 It is not observable from inside the app: evdev timestamps come from the
 virtual device and are stamped at replay, so `kernel timestamp -> handler`
-measures ~0.2ms while the real delay sits upstream of it. The 0.75s audio
+measures ~0.2ms while the real delay sits upstream of it. The 1 s audio
 pre-roll independently masks the recording half of the symptom, leaving only
 a visibly late overlay and pointing the investigation at the wrong component.
 
 The decisive test is external: stop the remapper's service, try the hotkey,
 start it again. Prefer a non-modifier hotkey (`capslock`, a function key, or a
-modifier *combo*) over a bare modifier.
+modifier *combo*) over a bare modifier. Nathan keeps `fn`, so the development
+machine runs Toshy with `suspend = 0.2` (default 1 s) and the app keeps 1 s of
+pre-roll. Measure the remapper's hold with a uinput keyboard that has a full
+letter set (Toshy grabs only "keyboard-ish" devices), reading event
+timestamps on the remapper's virtual output.
 
 ## Audio Stack Restarts
 
