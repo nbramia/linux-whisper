@@ -103,10 +103,6 @@ The agent can autonomously plan, implement, test, review, and merge changes. It 
 | Skill | Purpose |
 |-------|---------|
 | `/draft-issue` | Create well-structured issues optimized for `/implement` |
-| `/mine-for-ideas` | Analyze a topic grounded in architecture constraints |
-| `/catchup` | Synthesize recent PR/commit activity |
-| `/standup` | Daily summary: shipped, in progress, blocked, next |
-| `/stale` | Find stale PRs, orphan branches, stale issues |
 
 ## Hotkey Latency and Keyboard Remappers
 
