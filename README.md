@@ -91,9 +91,10 @@ sudo apt install libportaudio2 xdotool wl-clipboard
 # For Wayland (wlroots compositors like Sway/Hyprland)
 sudo apt install wtype
 
-# For Wayland (GNOME/KDE)
+# For Wayland (GNOME/KDE): the app types through its own virtual keyboard
+# (python-evdev, part of the hotkey extra) and falls back to ydotool for
+# characters outside a US layout. The ydotoold daemon is not needed.
 sudo apt install ydotool
-# The ydotoold daemon is optional; ydotool works without it.
 ```
 
 ### Install from source
@@ -259,7 +260,7 @@ a dictation. Voice snippets follow the same rule.
 
 The caret cannot be read on GNOME Wayland, so the "has anything happened
 since" signal comes from the hotkey daemon, which reads keyboards and mice
-through evdev and ignores ydotool's own virtual keyboard. One gap: libinput
+through evdev and ignores the app's own virtual keyboard. One gap: libinput
 synthesises **touchpad taps** in userspace, so a tap-to-click never reaches
 evdev as a button press. After moving the caret with a tap, a following
 dictation may get a space it should not; a physical click, or any key,
@@ -432,7 +433,7 @@ src/linux_whisper/
         formatting.py   # Rule-based number/date/time/currency/email formatting
         llm.py          # Qwen3-4B-Instruct-2507 via llama-cpp-python (ROCm GPU offload)
     inject/
-        injector.py     # Display server detection, xdotool/wtype/ydotool/clipboard, dictation spacing
+        injector.py     # Display server detection, xdotool/wtype/persistent keyboard + ydotool/clipboard, dictation spacing
 tests/
     conftest.py         # Shared fixtures, optional dependency stubs
     test_app.py         # Pipeline orchestration, state transitions, latency

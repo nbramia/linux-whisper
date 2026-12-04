@@ -5,14 +5,18 @@ All subprocess calls are mocked; no actual typing tools are invoked.
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, patch
+import sys
+import types
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+import linux_whisper.inject.injector as injector_mod
 from linux_whisper.config import InjectConfig
 from linux_whisper.inject.injector import (
     ClipboardInjector,
     DisplayServer,
+    VirtualKeyboard,
     WtypeInjector,
     XdotoolInjector,
     YdotoolInjector,
@@ -21,6 +25,26 @@ from linux_whisper.inject.injector import (
     detect_injector,
     leading_space,
 )
+
+
+class _Codes:
+    """Stand-in for ``evdev.ecodes``: every KEY_* name maps to a stable int."""
+
+    EV_KEY = 1
+
+    def __getattr__(self, name: str) -> int:
+        return 1000 + sum(ord(c) * (i + 1) for i, c in enumerate(name))
+
+
+@pytest.fixture(autouse=True)
+def fake_evdev(monkeypatch):
+    """Keep every test here off the real /dev/uinput."""
+    module = types.SimpleNamespace(ecodes=_Codes(), UInput=MagicMock())
+    monkeypatch.setitem(sys.modules, "evdev", module)
+    monkeypatch.setattr(injector_mod, "_KEYBOARD_SETTLE_S", 0.0)
+    monkeypatch.setattr(injector_mod, "_MIN_KEY_GAP_S", 0.0)
+    return module
+
 
 # ── Spacing between successive dictations ───────────────────────────────────
 
@@ -336,6 +360,97 @@ class TestYdotoolInjector:
         args = mock_run.call_args[0]
         assert args[args.index("--key-delay") + 1] == "30"
         assert args[args.index("--delay") + 1] == "60"
+
+
+    async def test_types_through_persistent_keyboard(self):
+        keyboard = MagicMock()
+        keyboard.can_type.return_value = True
+        injector = YdotoolInjector(InjectConfig(method="ydotool", typing_delay=3), keyboard)
+
+        with patch("linux_whisper.inject.injector._run", new_callable=AsyncMock) as mock_run:
+            result = await injector.inject("Hello there.")
+
+        assert result is True
+        keyboard.type.assert_called_once_with("Hello there.", 3)
+        mock_run.assert_not_called()
+
+    async def test_untypeable_text_falls_back_to_ydotool(self):
+        keyboard = MagicMock()
+        keyboard.can_type.return_value = False
+        injector = YdotoolInjector(InjectConfig(method="ydotool"), keyboard)
+
+        with patch("linux_whisper.inject.injector._run", new_callable=AsyncMock) as mock_run:
+            mock_run.return_value = (0, b"", b"")
+            result = await injector.inject("café")
+
+        assert result is True
+        keyboard.type.assert_not_called()
+        assert "café" in mock_run.call_args[0]
+
+    async def test_keyboard_write_error_reports_failure(self):
+        keyboard = MagicMock()
+        keyboard.can_type.return_value = True
+        keyboard.type.side_effect = OSError("No such device")
+        injector = YdotoolInjector(InjectConfig(method="ydotool"), keyboard)
+
+        assert await injector.inject("hello") is False
+
+
+class TestVirtualKeyboard:
+
+    def test_name_opts_out_of_toshy_and_hotkey_counting(self, fake_evdev):
+        VirtualKeyboard()
+        name = fake_evdev.UInput.call_args.kwargs["name"]
+        assert "XWayKeyz (virtual)" in name  # Toshy (xwaykeyz) does not grab it
+        assert "ydotool" in name  # the hotkey daemon does not count it as user input
+
+    def test_types_with_shift_where_needed(self, fake_evdev):
+        e = fake_evdev.ecodes
+        VirtualKeyboard().type("aA!", 0)
+        writes = [c.args for c in fake_evdev.UInput.return_value.write.call_args_list]
+        assert writes == [
+            (e.EV_KEY, e.KEY_A, 1), (e.EV_KEY, e.KEY_A, 0),
+            (e.EV_KEY, e.KEY_LEFTSHIFT, 1), (e.EV_KEY, e.KEY_A, 1),
+            (e.EV_KEY, e.KEY_A, 0), (e.EV_KEY, e.KEY_LEFTSHIFT, 0),
+            (e.EV_KEY, e.KEY_LEFTSHIFT, 1), (e.EV_KEY, e.KEY_1, 1),
+            (e.EV_KEY, e.KEY_1, 0), (e.EV_KEY, e.KEY_LEFTSHIFT, 0),
+        ]
+
+    def test_waits_for_compositor_on_a_new_keyboard(self, fake_evdev, monkeypatch):
+        monkeypatch.setattr(injector_mod, "_KEYBOARD_SETTLE_S", 0.5)
+        keyboard = VirtualKeyboard()
+        with patch("linux_whisper.inject.injector.time.sleep") as sleep:
+            keyboard.type("a", 0)
+        assert sleep.call_args_list[0].args[0] > 0.4
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            ('It\'s 3:45 p.m. -- "Q4" (v2.1)? [a] {b} a+b=c ~/x | `y`', True),
+            ("#1 & $5 ^_^ <t> \\p\n\tZ", True),
+            ("café", False),
+            ("—", False),
+        ],
+    )
+    def test_can_type(self, text, expected):
+        assert VirtualKeyboard.can_type(text) is expected
+
+    def test_open_returns_none_without_uinput(self, fake_evdev):
+        fake_evdev.UInput.side_effect = PermissionError("/dev/uinput")
+        assert VirtualKeyboard.open() is None
+
+    def test_auto_wayland_uses_persistent_keyboard(self, monkeypatch):
+        monkeypatch.setenv("XDG_SESSION_TYPE", "wayland")
+        monkeypatch.setenv("XDG_CURRENT_DESKTOP", "GNOME")
+        monkeypatch.delenv("SWAYSOCK", raising=False)
+        monkeypatch.delenv("HYPRLAND_INSTANCE_SIGNATURE", raising=False)
+        sentinel = MagicMock()
+        with (
+            patch("linux_whisper.inject.injector.shutil.which", return_value="/usr/bin/ydotool"),
+            patch.object(VirtualKeyboard, "open", return_value=sentinel),
+        ):
+            injector = detect_injector(InjectConfig(method="auto"))
+        assert injector._keyboard is sentinel
 
 
 class TestClipboardInjector:
