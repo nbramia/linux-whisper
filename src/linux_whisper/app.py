@@ -33,6 +33,10 @@ logger = logging.getLogger(__name__)
 
 # -- live speech-level metering for the overlay pill / tray ------------------
 _LEVEL_WINDOW_S = 0.1        # audio window each sample is measured over
+# Audio kept from before the hotkey press. Covers starting to speak a beat
+# early, plus the hold a keyboard remapper puts on a modifier hotkey (Toshy:
+# 0.2 s on the development machine, its own default 1 s).
+_PRE_ROLL_S = 1.0
 _LEVEL_POLL_S = 1 / 30       # sample near the overlay's 30fps redraw
 _LEVEL_SPAN_DB = 30.0        # dB above the noise floor that fills a bar
 _SPEECH_ON_NORM = 0.25       # ~7.5 dB above floor to latch speech on
@@ -430,11 +434,11 @@ class App:
         latency, then schedules the async state transition.
         """
         # Grab pre-roll audio BEFORE starting recording (which clears the ring buffer).
-        # This captures ~0.75s of audio from before fn was pressed, ensuring
+        # This captures _PRE_ROLL_S of audio from before fn was pressed, ensuring
         # we don't lose the first words if the user starts speaking immediately.
         pre_roll = None
         if self._audio:
-            pre_roll = self._audio.get_pre_roll(0.75)
+            pre_roll = self._audio.get_pre_roll(_PRE_ROLL_S)
             self._audio.start_recording()
         # Show the pill before touching STT. Two reasons it must be here and
         # not in the async follow-up: Overlay.show() only marshals onto the
