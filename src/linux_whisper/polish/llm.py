@@ -52,7 +52,14 @@ logger = logging.getLogger(__name__)
 # So the model lives in ``llm_worker.py``, and an idle unload ends that
 # process. llama-cpp-python is looked up, never imported, here: importing it
 # and probing the GPU would open a context in this process.
-_LLAMA_AVAILABLE = importlib.util.find_spec("llama_cpp") is not None
+def _llama_installed() -> bool:
+    try:
+        return importlib.util.find_spec("llama_cpp") is not None
+    except ValueError:  # already in sys.modules without a spec (a test stub)
+        return "llama_cpp" in sys.modules
+
+
+_LLAMA_AVAILABLE = _llama_installed()
 if not _LLAMA_AVAILABLE:
     logger.debug(
         "llama-cpp-python not installed; LLMCorrector will pass text through unchanged"
