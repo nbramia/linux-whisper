@@ -1653,10 +1653,6 @@ class TestLLMCorrectorDevice:
             "linux_whisper.polish.llm._DEFAULT_MODEL_DIR",
             Path("/tmp/nonexistent-llm-dir"),
         )
-        monkeypatch.setattr(
-            "linux_whisper.polish.llm.llama_supports_gpu_offload",
-            lambda: False,
-        )
         cfg = PolishConfig(llm_device="rocm")
         corrector = LLMCorrector(config=cfg)
         # Model won't load (no file), but config is set — the fallback
@@ -2342,7 +2338,6 @@ def fake_llama(monkeypatch, tmp_path):
     _FakeLlama.gate = None
     monkeypatch.setattr(llm_mod, "_LLAMA_AVAILABLE", True)
     monkeypatch.setattr(llm_mod, "Llama", _FakeLlama)
-    monkeypatch.setattr(llm_mod, "llama_supports_gpu_offload", lambda: False)
     yield model
     _FakeLlama.gate = None
 
@@ -2613,3 +2608,85 @@ class TestPipelinePreloadDelegation:
         pipeline = PolishPipeline(PolishConfig(llm=False))
         pipeline.preload_llm()
         pipeline.close()
+
+
+# ── Stage 4c model in a child process ────────────────────────────────────────
+
+_FAKE_WORKER = r'''
+import json, sys
+init = json.loads(sys.stdin.readline())
+if init["model_path"].endswith("broken.gguf"):
+    sys.exit(3)
+print(json.dumps({"status": "ready", "n_gpu_layers": init["n_gpu_layers"]}), flush=True)
+for line in sys.stdin:
+    kwargs = json.loads(line)["kwargs"]
+    text = kwargs["messages"][-1]["content"]
+    if text == "crash":
+        sys.exit(4)
+    if text == "fail":
+        print(json.dumps({"status": "error", "error": "ValueError: bad"}), flush=True)
+        continue
+    reply = {"choices": [{"message": {"content": text.upper()}}]}
+    print(json.dumps({"status": "ok", "response": reply}), flush=True)
+'''
+
+
+class TestLLMProcess:
+    @pytest.fixture(autouse=True)
+    def fake_worker(self, monkeypatch, tmp_path):
+        script = tmp_path / "fake_llm_worker.py"
+        script.write_text(_FAKE_WORKER)
+        monkeypatch.setattr(llm_mod, "_WORKER_SCRIPT", script)
+
+    @staticmethod
+    def _open(path: str = "model.gguf", n_gpu_layers: int = -1) -> llm_mod.LLMProcess:
+        return llm_mod.LLMProcess(
+            model_path=path, n_ctx=2048, n_threads=4, n_threads_batch=4,
+            n_gpu_layers=n_gpu_layers,
+        )
+
+    def test_infers_in_child_and_close_ends_it(self):
+        model = self._open()
+        try:
+            assert model.n_gpu_layers == -1
+            reply = model.create_chat_completion(messages=[{"role": "user", "content": "hi"}])
+            assert reply["choices"][0]["message"]["content"] == "HI"
+        finally:
+            model.close()
+        assert model._process.poll() is not None
+        model.close()  # idempotent
+
+    def test_failed_load_raises_and_reaps_child(self):
+        with pytest.raises(RuntimeError, match="exited"):
+            self._open("broken.gguf")
+
+    def test_inference_error_raises(self):
+        model = self._open()
+        try:
+            with pytest.raises(RuntimeError, match="bad"):
+                model.create_chat_completion(messages=[{"role": "user", "content": "fail"}])
+        finally:
+            model.close()
+
+    def test_child_exit_raises(self):
+        model = self._open()
+        try:
+            with pytest.raises(RuntimeError, match="exited"):
+                model.create_chat_completion(messages=[{"role": "user", "content": "crash"}])
+        finally:
+            model.close()
+
+    def test_corrector_uses_child_process(self, monkeypatch, tmp_path):
+        model_file = tmp_path / "m.gguf"
+        model_file.write_bytes(b"")
+        monkeypatch.setattr(llm_mod, "_LLAMA_AVAILABLE", True)
+        monkeypatch.setattr(llm_mod, "Llama", llm_mod.LLMProcess)
+        corrector = LLMCorrector(config=PolishConfig(llm_model=str(model_file)))
+        try:
+            assert corrector.preload()
+            assert corrector.wait_until_loaded(10)
+            child = corrector._model._process
+            assert corrector.process("send it to sarah") == "SEND IT TO SARAH"
+        finally:
+            corrector.close()
+        assert child.poll() is not None
