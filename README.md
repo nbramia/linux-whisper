@@ -24,7 +24,7 @@ Local voice dictation for Linux. Press a hotkey, speak naturally with filler wor
 - **Pre-roll buffer** (1 s) captures audio before the hotkey press
 - **Text injection** auto-detects display server and compositor, types at about 0.4 ms per character (a 350-character paragraph lands in under 0.2 s), and puts one space between successive dictations typed into the same spot
 - **Long dictations finish as fast as short ones**: each completed 30-second window is transcribed while you are still speaking, so only the last window remains after release
-- **No stalls**: the LLM is loaded in the background at startup and released when idle, and whisper's timestamp overruns are clamped instead of failing the dictation
+- **No stalls**: the LLM is loaded in the background at startup and released when idle (it runs in its own process, so releasing it also gives its GPU queues back), and whisper's timestamp overruns are clamped instead of failing the dictation
 - **System tray** with state icons, model/mode switcher, snippets menu, latency stats
 - **Floating GTK3 pill overlay** (via XWayland) with animated audio level bars driven by live mic input — the primary recording indicator; positioned at `bottom-center` (default), `center`, or `top-center` via config, never steals input focus
 - **Full YAML configuration** with validation
@@ -431,7 +431,8 @@ src/linux_whisper/
         disfluency.py   # BERT ONNX / regex filler removal
         punctuation.py  # ELECTRA ONNX / rule-based punctuation
         formatting.py   # Rule-based number/date/time/currency/email formatting
-        llm.py          # Qwen3-4B-Instruct-2507 via llama-cpp-python (ROCm GPU offload)
+        llm.py          # Qwen3-4B-Instruct-2507 via llama-cpp-python (ROCm GPU offload), in a child process
+        llm_worker.py   # The child process hosting the model; ending it frees its GPU queues
     inject/
         injector.py     # Display server detection, xdotool/wtype/persistent keyboard + ydotool/clipboard, dictation spacing
 tests/

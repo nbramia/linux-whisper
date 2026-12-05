@@ -17,13 +17,20 @@ waits for an in-progress load for at most the inference timeout and otherwise
 returns the input unchanged.  After ``polish.llm_idle_unload_s`` seconds
 without a call (0 = never) the model is closed to free its memory and GPU
 queue; the next recording start reloads it in the background.  This mirrors
-the GPU whisper worker's idle unload in ``stt/whisper_gpu.py``.
+the GPU whisper worker's idle unload in ``stt/whisper_gpu.py``, and like that
+worker the model runs in a child process (``llm_worker.py``), because ROCm
+returns a process's GPU queues only when the process exits.
 """
 
 from __future__ import annotations
 
+import contextlib
+import importlib.util
+import json
 import logging
 import os
+import subprocess
+import sys
 import threading
 import time
 import weakref
@@ -36,19 +43,103 @@ from linux_whisper.config import MODELS_DIR, PolishConfig
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
-# Optional llama-cpp-python import
+# The model runs in a child process
 # ---------------------------------------------------------------------------
-try:
-    from llama_cpp import Llama, llama_supports_gpu_offload
 
-    _LLAMA_AVAILABLE = True
-except ImportError:
-    _LLAMA_AVAILABLE = False
-    Llama = None  # type: ignore[assignment,misc]
-    llama_supports_gpu_offload = None  # type: ignore[assignment]
+# ROCm keeps a process's GPU queues (one of the GPU's eight SDMA queues among
+# them) until the process exits; closing the model does not return them, and
+# even a CPU-only model in the ROCm build of llama.cpp opens a GPU context.
+# So the model lives in ``llm_worker.py``, and an idle unload ends that
+# process. llama-cpp-python is looked up, never imported, here: importing it
+# and probing the GPU would open a context in this process.
+_LLAMA_AVAILABLE = importlib.util.find_spec("llama_cpp") is not None
+if not _LLAMA_AVAILABLE:
     logger.debug(
         "llama-cpp-python not installed; LLMCorrector will pass text through unchanged"
     )
+
+_WORKER_SCRIPT = Path(__file__).with_name("llm_worker.py")
+
+
+class LLMProcess:
+    """A llama.cpp model hosted in ``llm_worker.py``, with ``Llama``'s two calls.
+
+    Construction starts the child and blocks until the model has loaded;
+    ``close`` ends the child, which releases its GPU queues.
+    """
+
+    def __init__(
+        self,
+        *,
+        model_path: str,
+        n_ctx: int,
+        n_threads: int,
+        n_threads_batch: int,
+        n_gpu_layers: int,
+        verbose: bool = False,
+    ) -> None:
+        del verbose  # the child always loads quietly
+        self._lock = threading.Lock()
+        self._process = subprocess.Popen(
+            [sys.executable, str(_WORKER_SCRIPT)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=None,  # inherit, so llama.cpp's messages reach the journal
+            text=True,
+            bufsize=1,
+        )
+        try:
+            reply = self._call(
+                {
+                    "model_path": model_path,
+                    "n_ctx": n_ctx,
+                    "n_threads": n_threads,
+                    "n_threads_batch": n_threads_batch,
+                    "n_gpu_layers": n_gpu_layers,
+                }
+            )
+            if reply.get("status") != "ready":
+                raise RuntimeError(f"LLM process did not load the model: {reply}")
+        except BaseException:
+            self.close()
+            raise
+        self.n_gpu_layers: int = int(reply.get("n_gpu_layers", 0))
+        self.pid: int = self._process.pid
+
+    def _call(self, message: dict) -> dict:
+        process = self._process
+        assert process.stdin is not None and process.stdout is not None
+        with self._lock:
+            process.stdin.write(json.dumps(message) + "\n")
+            process.stdin.flush()
+            line = process.stdout.readline()
+        if not line:
+            raise RuntimeError(f"LLM process exited (code {process.poll()})")
+        return json.loads(line)
+
+    def create_chat_completion(self, **kwargs: Any) -> dict:
+        reply = self._call({"kwargs": kwargs})
+        if reply.get("status") != "ok":
+            raise RuntimeError(f"LLM inference failed in the child: {reply.get('error')}")
+        return reply["response"]
+
+    def close(self) -> None:
+        """End the child process. Safe to call more than once."""
+        process = self._process
+        if process.poll() is not None:
+            return
+        with contextlib.suppress(OSError):
+            process.stdin.close()  # type: ignore[union-attr]
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+
+# The factory ``_try_load_model`` builds a model with (tests substitute it).
+Llama: Any = LLMProcess if _LLAMA_AVAILABLE else None
+
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -181,17 +272,8 @@ class LLMCorrector:
             else max(1, os.cpu_count() or 4)
         )
 
-        # Determine GPU offload based on config
-        n_gpu_layers = 0
-        device_label = "CPU"
-        if self._config.llm_device == "rocm":
-            if llama_supports_gpu_offload and llama_supports_gpu_offload():
-                n_gpu_layers = -1  # offload all layers
-                device_label = "ROCm GPU"
-            else:
-                logger.warning(
-                    "llm_device='rocm' but GPU offload not available — falling back to CPU"
-                )
+        # The child falls back to CPU when GPU offload is unavailable.
+        n_gpu_layers = -1 if self._config.llm_device == "rocm" else 0
 
         t0 = time.perf_counter()
         try:
@@ -217,13 +299,15 @@ class LLMCorrector:
             self._model = model
             self._loaded = True
             self._arm_idle_timer()
+        n_gpu_layers = getattr(model, "n_gpu_layers", n_gpu_layers)
         logger.info(
-            "Loaded LLM model from %s in %.0f ms (device=%s, threads=%d, gpu_layers=%d)",
+            "Loaded LLM model from %s in %.0f ms (device=%s, threads=%d, gpu_layers=%d, pid=%s)",
             model_path,
             (time.perf_counter() - t0) * 1000,
-            device_label,
+            "ROCm GPU" if n_gpu_layers else "CPU",
             n_threads,
             n_gpu_layers,
+            getattr(model, "pid", "in-process"),
         )
 
     def _resolve_model_path(self) -> Path | None:
