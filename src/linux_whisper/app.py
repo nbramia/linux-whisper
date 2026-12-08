@@ -269,6 +269,12 @@ class App:
 
         logger.info("Ready — press %s to dictate", self.config.hotkey)
 
+        # Every thread and stream exists now: pin what they touch, so an fn
+        # press after hours idle on a loaded machine does not wait on swap.
+        from linux_whisper.memlock import lock_resident_memory
+
+        lock_resident_memory("dictation process")
+
         # Load the speech model now, on its own thread, so the first
         # dictation after a start does not wait for it (4-31 s measured),
         # then warm the stage 4c model so the first self-correction never

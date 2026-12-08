@@ -15,6 +15,11 @@ MemoryHigh=8G
 MemoryMax=10G
 MemorySwapMax=1G
 TimeoutStopSec=15
+# Dictation is interactive: when agent sessions or builds load the CPU, its
+# hotkey, audio and overlay threads go first. The app also locks the pages it
+# touches in RAM (see memlock.py), which needs LimitMEMLOCK of a few GB; most
+# distributions default to 8 MB, which leaves it working but unprotected.
+CPUWeight=1000
 # Keeps a native error loop (PortAudio prints to stderr) from flooding the journal.
 LogRateLimitIntervalSec=30s
 LogRateLimitBurst=1000

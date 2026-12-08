@@ -59,6 +59,25 @@ def _send_msg(stdout, msg: dict) -> None:
     stdout.flush()
 
 
+def _lock_resident_memory() -> None:
+    """Pin touched pages so a transcription after hours idle does not wait on swap.
+
+    Loads ``linux_whisper/memlock.py`` by path: importing the package here
+    would pull numpy in through ``linux_whisper/__init__``.
+    """
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parent.parent / "memlock.py"
+    spec = importlib.util.spec_from_file_location("_lw_memlock", path)
+    if spec is None or spec.loader is None:
+        logger.warning("Cannot keep the GPU worker in RAM: %s not found", path)
+        return
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.lock_resident_memory("GPU worker")
+
+
 # ── Main loop ────────────────────────────────────────────────────────
 
 def main() -> None:
@@ -79,6 +98,7 @@ def main() -> None:
         model_path, n_threads=n_threads, redirect_whispercpp_logs_to=False
     )
     logger.info("Model loaded — GPU worker ready")
+    _lock_resident_memory()
 
     _send_msg(stdout, {"status": "ready"})
 
