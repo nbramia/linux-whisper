@@ -2690,3 +2690,54 @@ class TestLLMProcess:
         finally:
             corrector.close()
         assert child.poll() is not None
+
+
+# ── Spoken symbols and already-punctuated input ──────────────────────────────
+
+
+class TestSpokenSymbols:
+    @pytest.mark.parametrize(
+        ("spoken", "written"),
+        [
+            ("Then write me a slash goal statement to use slash implement.",
+             "Then write me a /goal statement to use /implement."),
+            ("Open SRC slash Linux underscore whisper slash stt slash parakeet dot py.",
+             "Open SRC/Linux_whisper/stt/parakeet.py."),
+            ("It lives in slash var slash log slash syslog.", "It lives in /var/log/syslog."),
+            ("Create a quote Hermes-LifeOS integration end quote milestone.",
+             'Create a "Hermes-LifeOS integration" milestone.'),
+            ("The variable is called max underscore default underscore threads.",
+             "The variable is called max_default_threads."),
+            ("Check the dot env file in the project root.",
+             "Check the .env file in the project root."),
+            ("Email me at nathan at example dot com.", "Email me at nathan@example.com."),
+        ],
+    )
+    def test_spoken_form_becomes_symbol(self, spoken, written):
+        assert SpokenFormFormatter().process(spoken) == written
+
+    @pytest.mark.parametrize(
+        "prose",
+        [
+            "We should quote the customer on that.",
+            "The deploy just needs another review.",
+            "Prices were cut by a third.",
+        ],
+    )
+    def test_prose_is_untouched(self, prose):
+        assert SpokenFormFormatter().process(prose) == prose
+
+
+class TestAlreadyPunctuatedInput:
+    def test_stt_punctuation_is_kept_without_clause_commas(self):
+        restorer = PunctuationRestorer()
+        restorer._using_onnx = False
+        text = "Go back and review the issue and the two PRs."
+        assert restorer.process(text) == text
+
+    def test_unpunctuated_input_still_gets_clause_commas(self):
+        restorer = PunctuationRestorer()
+        restorer._using_onnx = False
+        assert restorer.process("go back and review the issue and the two PRs") == (
+            "Go back, and review the issue, and the two PRs."
+        )

@@ -77,8 +77,8 @@ record a larger set of sentences you actually dictate, one per line in a file,
 over as many sittings as you like:
 
 ```bash
-python -m tests.benchmarks.record --prompts ~/dictation-prompts/mine.txt \
-    --out ~/dictation-fixtures-mine --resume
+python -m tests.benchmarks.record --prompts my-sentences.txt \
+    --out ~/my-fixtures --resume
 ```
 
 Ids come from the file name and line number (`mine-007`), so `--resume` skips

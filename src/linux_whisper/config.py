@@ -30,6 +30,11 @@ class STTConfig:
     # Stop the GPU whisper worker after this many idle seconds, releasing its
     # VRAM and SDMA queue; the next dictation reloads it (~4s). 0 = never.
     gpu_idle_unload_s: int = 1200
+    # Words whisper should expect: names, product terms and jargon it would
+    # otherwise mishear ("Tailscale" as "TLCL"). Given to whisper.cpp as its
+    # initial prompt, so it biases spelling without adding words; whisper-cpp
+    # backends only. Keep it to the words actually dictated (a few dozen).
+    vocabulary: list[str] = field(default_factory=list)
 
     VALID_BACKENDS = ("faster-whisper", "moonshine", "parakeet", "whisper-cpp")
     VALID_MODELS = (
@@ -149,6 +154,8 @@ class Config:
             errors.append(
                 f"stt.gpu_idle_unload_s must be >= 0 (0 disables), got {self.stt.gpu_idle_unload_s}"
             )
+        if not all(isinstance(word, str) and word.strip() for word in self.stt.vocabulary):
+            errors.append("stt.vocabulary must be a list of non-empty words or phrases")
         if self.polish.llm_idle_unload_s < 0:
             errors.append(
                 "polish.llm_idle_unload_s must be >= 0 (0 disables), "

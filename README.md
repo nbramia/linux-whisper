@@ -189,6 +189,7 @@ stt:
   device: "rocm"               # rocm (GPU) | cpu — auto-falls back to CPU
   threads: 0                   # CPU threads (0 = auto)
   gpu_idle_unload_s: 1200      # stop the GPU worker after 20 min idle (0 = never)
+  vocabulary: []               # your own terms whisper mishears: [LifeOS, Tailscale, worktree]
 
 # Polish pipeline — cleans up raw transcripts
 polish:

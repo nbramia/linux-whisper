@@ -94,8 +94,11 @@ def main() -> None:
     n_threads = init_msg.get("n_threads", 4)
 
     logger.info("Loading model: %s (threads=%d)", model_path, n_threads)
+    # pywhispercpp keeps parameters set at construction for every later
+    # transcribe call, so the vocabulary prompt is given once, here.
+    extra = {"initial_prompt": init_msg["initial_prompt"]} if init_msg.get("initial_prompt") else {}
     model = _WhisperModel(
-        model_path, n_threads=n_threads, redirect_whispercpp_logs_to=False
+        model_path, n_threads=n_threads, redirect_whispercpp_logs_to=False, **extra
     )
     logger.info("Model loaded — GPU worker ready")
     _lock_resident_memory()

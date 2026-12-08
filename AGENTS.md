@@ -86,7 +86,7 @@ python -m tests.benchmarks.run --compare tests/benchmarks/baseline/current.json 
 3. Stay clear of 03:30 to about 05:00 (LifeOS nightly sync and reindex) and of the vault index job, which runs every 15 minutes.
 4. Afterwards, check that no benchmark process is left in `/sys/class/kfd/kfd/proc`, and that `journalctl -k --since -1h | grep SDMA` shows no refusal.
 
-**Score on Nathan's own voice.** `~/dictation-fixtures` holds 28 read prompts recorded on 2026-08-10, too few to separate two models closer than about 5 points of WER. `~/dictation-prompts/mine.txt` holds 160 sentences taken from his own typed and dictated prompts, recorded with `python -m tests.benchmarks.record --prompts ~/dictation-prompts/mine.txt --out ~/dictation-fixtures-mine --resume`. Score with `--fixtures-dir ~/dictation-fixtures-mine` and report a paired bootstrap interval, not only the point WER.
+**Score on Nathan's own voice.** The validation set for any STT, polish or model change is `~/.local/share/linux-whisper/validation/nathan-2026-12`: 58 clips Nathan recorded on 2026-12-08, reading sentences taken from his own Claude Code prompts (references are the sentences as written; a backup lives in `~/Code/Sync/state/linux-whisper-validation/`). Score with `--fixtures-dir` pointed at it, and report a paired bootstrap interval with the point WER: at 58 clips, differences under about ±2 points are not resolvable. It is his voice and phrasing: never commit it here (this repo is public) or to any public mirror. The older `~/dictation-fixtures` holds 28 prompts an agent wrote, read on 2026-08-10.
 
 ## Escalation Rules
 
