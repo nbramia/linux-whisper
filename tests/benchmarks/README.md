@@ -66,10 +66,23 @@ python -m tests.benchmarks.record --out ~/dictation-fixtures
 python -m tests.benchmarks.run --suite stt --fixtures-dir ~/dictation-fixtures
 ```
 
-It walks 15 prompts covering fillers, stammers, self-corrections, numbers,
+It walks 28 prompts covering fillers, stammers, self-corrections, numbers,
 dates, technical vocabulary, and questions, writing the `clip.wav` + `clip.txt`
 pairs `--fixtures-dir` expects. Re-take a bad one with `--only <prompt-id>`.
 Any directory of `.wav`/`.txt` pairs works, so hand-made fixtures are fine too.
+
+28 clips cannot separate two models closer than about 5 points of WER: only a
+handful of clips differ, and the bootstrap interval spans zero. For a decision,
+record a larger set of sentences you actually dictate, one per line in a file,
+over as many sittings as you like:
+
+```bash
+python -m tests.benchmarks.record --prompts ~/dictation-prompts/mine.txt \
+    --out ~/dictation-fixtures-mine --resume
+```
+
+Ids come from the file name and line number (`mine-007`), so `--resume` skips
+what is already recorded and `--only mine-007` re-takes one line.
 
 **Text** fixtures live in `text_fixtures.py`, tagged by category: `filler`,
 `repetition`, `false-start`, `self-correction`, `formatting`, `punctuation`, and

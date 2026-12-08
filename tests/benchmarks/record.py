@@ -133,6 +133,22 @@ def write_wav(path: Path, audio, sample_rate: int = SAMPLE_RATE) -> None:
         wav.writeframes(pcm.tobytes())
 
 
+def load_prompt_file(path: Path) -> list[tuple[str, str, tuple[str, ...]]]:
+    """Prompts from *path*, one sentence per line, as ``(id, reference, tags)``.
+
+    Ids are the file's stem and the line number (``mine-007``), so a re-take
+    or a resumed sitting lands on the same files. Blank lines and lines
+    starting with ``#`` are skipped but still counted, keeping ids stable when
+    a line is commented out.
+    """
+    prompts: list[tuple[str, str, tuple[str, ...]]] = []
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        text = line.strip()
+        if text and not text.startswith("#"):
+            prompts.append((f"{path.stem}-{number:03d}", text, ("own",)))
+    return prompts
+
+
 def record_one(sd, max_seconds: float) -> object:
     """Record until the user presses Enter, or *max_seconds* elapses.
 
@@ -185,10 +201,22 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--list", action="store_true", help="List prompt ids and tags, then exit"
     )
+    parser.add_argument(
+        "--prompts",
+        type=Path,
+        help="Read prompts from this file (one sentence per line) instead of the "
+        "built-in set; use sentences you actually dictate",
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Skip prompts already recorded in --out, to split a long set over sittings",
+    )
     args = parser.parse_args(argv)
 
+    all_prompts = load_prompt_file(args.prompts) if args.prompts else PROMPTS
     if args.list:
-        for pid, reference, tags in PROMPTS:
+        for pid, reference, tags in all_prompts:
             print(f"{pid:<22} [{','.join(tags)}]  {reference[:50]}")
         return 0
 
@@ -196,7 +224,9 @@ def main(argv: list[str] | None = None) -> int:
     sd = _require_sounddevice()
 
     args.out.mkdir(parents=True, exist_ok=True)
-    prompts = [p for p in PROMPTS if not args.only or p[0] == args.only]
+    prompts = [p for p in all_prompts if not args.only or p[0] == args.only]
+    if args.resume:
+        prompts = [p for p in prompts if not (args.out / f"{p[0]}.wav").exists()]
     if args.tags:
         wanted = {t.strip() for t in args.tags.split(",") if t.strip()}
         prompts = [p for p in prompts if wanted & set(p[2])]
