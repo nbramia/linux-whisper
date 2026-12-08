@@ -429,3 +429,20 @@ class TestFrozen:
         stt = STTConfig()
         with pytest.raises(AttributeError):
             stt.backend = "other"  # type: ignore[misc]
+
+
+class TestVocabulary:
+    def test_vocabulary_from_yaml_list(self):
+        cfg = Config.from_dict({"stt": {"vocabulary": ["LifeOS", "Tailscale"]}})
+        assert cfg.stt.vocabulary == ["LifeOS", "Tailscale"]
+        assert cfg.validate() == []
+
+    def test_blank_vocabulary_entry_is_invalid(self):
+        cfg = Config.from_dict({"stt": {"vocabulary": ["LifeOS", " "]}})
+        assert any("stt.vocabulary" in error for error in cfg.validate())
+
+    def test_prompt_lists_words(self):
+        from linux_whisper.stt.vocabulary import vocabulary_prompt
+
+        assert vocabulary_prompt(["LifeOS", " Tailscale ", ""]) == "LifeOS, Tailscale."
+        assert vocabulary_prompt([]) is None

@@ -16,6 +16,7 @@ import numpy as np
 
 from linux_whisper.config import MODELS_DIR, Config
 from linux_whisper.stt.engine import TranscriptResult, TranscriptSegment
+from linux_whisper.stt.vocabulary import vocabulary_prompt
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -110,6 +111,7 @@ class WhisperCppEngine:
         self._threads = config.stt.threads or os.cpu_count() or 4
         self._device = config.stt.device
         self._model_path = _resolve_model_path(self._model_name)
+        self._vocabulary = config.stt.vocabulary
 
         self._whisper: Any | None = None  # WhisperModel instance
         self._stream_started = False
@@ -156,10 +158,12 @@ class WhisperCppEngine:
         if not self._use_gpu:
             os.environ["GGML_CUDA_NO_PINNED"] = "1"
 
+        prompt = vocabulary_prompt(self._vocabulary)
         self._whisper = WhisperModel(
             str(self._model_path),
             n_threads=self._threads,
             redirect_whispercpp_logs_to=False,
+            **({"initial_prompt": prompt} if prompt else {}),
         )
 
         device_label = "ROCm GPU" if self._use_gpu else "CPU"

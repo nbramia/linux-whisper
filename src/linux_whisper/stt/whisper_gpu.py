@@ -38,6 +38,7 @@ import numpy as np
 
 from linux_whisper.config import MODELS_DIR, Config
 from linux_whisper.stt.engine import TranscriptResult, TranscriptSegment
+from linux_whisper.stt.vocabulary import vocabulary_prompt
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -367,6 +368,7 @@ class WhisperGPUEngine:
         self._model_name = config.stt.model
         self._threads = config.stt.threads or os.cpu_count() or 4
         self._model_path = self._resolve_model_path(self._model_name)
+        self._initial_prompt = vocabulary_prompt(config.stt.vocabulary)
 
         self._process: subprocess.Popen | None = None
         self._operation_timeout_s = _WORKER_INFERENCE_TIMEOUT
@@ -478,7 +480,12 @@ class WhisperGPUEngine:
         try:
             _send_msg(
                 self._process.stdin,
-                {"cmd": "init", "model_path": str(self._model_path), "n_threads": self._threads},
+                {
+                    "cmd": "init",
+                    "model_path": str(self._model_path),
+                    "n_threads": self._threads,
+                    "initial_prompt": getattr(self, "_initial_prompt", None),
+                },
                 deadline=deadline,
                 operation="startup",
             )

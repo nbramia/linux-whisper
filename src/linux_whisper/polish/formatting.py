@@ -183,6 +183,55 @@ def _format_emails(text: str) -> str:
     return _EMAIL_RE.sub(lambda m: f"{m[1]}@{m[2]}.{m[3].lower()}", text)
 
 
+# Spoken symbols in technical dictation. whisper usually writes these itself
+# ("max_default_threads", "/var/log"), but not always, and its vocabulary
+# prompt makes it spell them out more often ("slash goal", "quote ... end
+# quote"); these rules turn the spoken form into the symbol.
+_QUOTE_RE = re.compile(
+    r"\bquote,?\s+(.+?),?\s+(?:end\s+quote|unquote|close\s+quote)\b", re.IGNORECASE
+)
+_UNDERSCORE_RE = re.compile(r"\b(\w+)\s+underscore\s+(?=\w)", re.IGNORECASE)
+_EXTENSIONS = (
+    "py|sh|md|js|jsx|ts|tsx|json|ya?ml|toml|txt|cfg|ini|rs|go|html|css|sql|log|csv|conf|service"
+)
+_DOT_EXT_RE = re.compile(rf"\b([\w/-]+)\s+dot\s+({_EXTENSIONS})\b", re.IGNORECASE)
+_DOTFILE_RE = re.compile(r"\bdot\s+(env|gitignore|bashrc|zshrc|profile)\b", re.IGNORECASE)
+# Words that introduce a path rather than being its first component:
+# "lives in slash var slash log" is "/var/log", not "in/var/log".
+_PATH_LEADERS = frozenset(
+    {"a", "an", "the", "in", "into", "at", "to", "from", "on", "of", "under", "for",
+     "and", "or", "open", "run", "check", "edit", "see"}
+)
+_PATH_RE = re.compile(
+    r"(?:\b([\w.-]+)\s+)?slash\s+([\w.-]+(?:\s+slash\s+[\w.-]+)+)", re.IGNORECASE
+)
+_SLASH_WORD_RE = re.compile(r"(?<![\w/])slash\s+(?=[A-Za-z])", re.IGNORECASE)
+
+
+def _join_path(match: re.Match[str]) -> str:
+    head, rest = match.group(1), match.group(2)
+    path = "/" + re.sub(r"\s+slash\s+", "/", rest, flags=re.IGNORECASE)
+    if head is None:
+        return path
+    if head.lower() in _PATH_LEADERS:
+        return f"{head} {path}"
+    return head + path
+
+
+def _format_spoken_symbols(text: str) -> str:
+    """Convert spoken "quote ... end quote", "underscore", "dot py" and "slash"."""
+    text = _QUOTE_RE.sub(lambda m: f'"{m[1]}"', text)
+    while True:
+        joined = _UNDERSCORE_RE.sub(r"\1_", text)
+        if joined == text:
+            break
+        text = joined
+    text = _DOTFILE_RE.sub(lambda m: "." + m[1].lower(), text)
+    text = _DOT_EXT_RE.sub(lambda m: f"{m[1]}.{m[2].lower()}", text)
+    text = _PATH_RE.sub(_join_path, text)
+    return _SLASH_WORD_RE.sub("/", text)
+
+
 def _format_phone_numbers(text: str) -> str:
     """Convert sequences of 10 spoken digits to phone number format.
 
@@ -629,7 +678,8 @@ class SpokenFormFormatter:
     It processes text through a chain of sub-formatters:
 
     1. Email addresses
-    2. Phone numbers
+    2. Spoken symbols (quote ... end quote, underscore, dot py, slash)
+    3. Phone numbers
     3. Times
     4. Dates
     5. Currency
@@ -643,6 +693,7 @@ class SpokenFormFormatter:
 
         current = text
         current = _format_emails(current)
+        current = _format_spoken_symbols(current)
         current = _format_phone_numbers(current)
         current = _format_times(current)
         current = _format_dates(current)

@@ -152,6 +152,11 @@ def _is_literal_token(word: str) -> bool:
 # Common proper nouns / names are hard to detect without NER — we only handle
 # the pronoun "I" and sentence-initial capitalisation in the rule-based mode.
 
+# Punctuation an STT engine writes itself. This stage runs on the raw
+# transcript, before anything else adds punctuation, so any of these means the
+# engine punctuated it.
+_STT_PUNCTUATION_RE = re.compile(r"[.,;:?!]")
+
 # Clause boundary markers — words that often start a new clause/sentence in
 # dictated speech (used for rule-based comma / period insertion).
 _CLAUSE_MARKERS: set[str] = {
@@ -349,6 +354,13 @@ class PunctuationRestorer:
         if not text:
             return ""
 
+        # Text the STT engine already punctuated (whisper always does) keeps
+        # its commas: the clause-word rule below would otherwise add one before
+        # nearly every "and", "or", "so" and "if" ("Go back, and review the
+        # issue, and the two PRs"), which on Nathan's own dictations happened
+        # in most sentences. Only unpunctuated text (CTC backends) gets them.
+        already_punctuated = bool(_STT_PUNCTUATION_RE.search(text))
+
         # Split into crude sentences on existing terminal punctuation (if any)
         # then process each. This handles partially-punctuated input gracefully.
         sentences = _split_into_sentences(text)
@@ -358,7 +370,8 @@ class PunctuationRestorer:
             sentence = sentence.strip()
             if not sentence:
                 continue
-            sentence = _insert_commas(sentence)
+            if not already_punctuated:
+                sentence = _insert_commas(sentence)
             sentence = _capitalise_sentence(sentence)
             sentence = _ensure_terminal_punctuation(sentence)
             processed.append(sentence)
