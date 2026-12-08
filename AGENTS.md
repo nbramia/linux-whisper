@@ -130,6 +130,10 @@ timestamps on the remapper's virtual output.
 
 On the development machine, PipeWire and WirePlumber are restarted routinely, for example by Bluetooth changes from other tools. When that happens the input stream's callbacks stop, and PortAudio can then leak native memory without bound. `AudioPipeline`'s watchdog reopens the stream after 1.5 s without callbacks; see "Losing the input device" in `architecture.md`. To test it, restart the audio stack under a running pipeline (`systemctl --user restart pipewire wireplumber filter-chain`) and watch RSS for at least 90 s: the leak starts 15–75 s after the restart. Do it only while Nathan is idle (`gdbus call --session --dest org.gnome.Mutter.IdleMonitor --object-path /org/gnome/Mutter/IdleMonitor/Core --method org.gnome.Mutter.IdleMonitor.GetIdletime`), because it breaks every audio client on the machine. The memory caps in `contrib/systemd/linux-whisper.service` are the backstop. Keep them in the shipped unit.
 
+## Memory Pressure
+
+When the development machine is loaded (CI, many agent sessions, swap full), an idle dictation process gets swapped out and the next fn press stalls on disk for seconds: the audio watchdog fires, the kernel drops keyboard events, and the dictation is lost. The main process and the GPU worker therefore lock the pages they touch (`memlock.py`, `mlock2(MLOCK_ONFAULT)` per mapping), and the unit sets `CPUWeight=1000`. Check `VmLck`/`VmSwap` in `/proc/<pid>/status` and the "Keeping the ... in RAM" log lines when investigating a stall. Never provoke an OOM kill on nathan-linux to test this: it pages Nathan. Memory caps and `homelab-ci.slice` belong to homelab, as does any `MemoryMin` protection on `user.slice`.
+
 ## Latency Budgets
 
 Referenced during planning to assess whether a change is safe.

@@ -24,7 +24,7 @@ Local voice dictation for Linux. Press a hotkey, speak naturally with filler wor
 - **Pre-roll buffer** (1 s) captures audio before the hotkey press
 - **Text injection** auto-detects display server and compositor, types at about 0.4 ms per character (a 350-character paragraph lands in under 0.2 s), and puts one space between successive dictations typed into the same spot
 - **Long dictations finish as fast as short ones**: each completed 30-second window is transcribed while you are still speaking, so only the last window remains after release
-- **No stalls**: the LLM is loaded in the background at startup and released when idle (it runs in its own process, so releasing it also gives its GPU queues back), and whisper's timestamp overruns are clamped instead of failing the dictation
+- **No stalls**: the LLM is loaded in the background at startup and released when idle (it runs in its own process, so releasing it also gives its GPU queues back), and whisper's timestamp overruns are clamped instead of failing the dictation Its pages stay locked in RAM, so a busy machine cannot swap it out between dictations.
 - **System tray** with state icons, model/mode switcher, snippets menu, latency stats
 - **Floating GTK3 pill overlay** (via XWayland) with animated audio level bars driven by live mic input — the primary recording indicator; positioned at `bottom-center` (default), `center`, or `top-center` via config, never steals input focus
 - **Full YAML configuration** with validation
@@ -416,6 +416,7 @@ src/linux_whisper/
     focus.py            # Focused app detection (X11/Sway/Hyprland), context-aware prompts
     hotkey.py           # evdev global hotkey daemon
     snippets.py         # Voice snippet matching (fuzzy, case-insensitive)
+    memlock.py          # Locks touched pages in RAM so a loaded machine cannot swap dictation out
     state.py            # Async state machine (IDLE/RECORDING/PROCESSING/ERROR)
     overlay.py          # GTK3 (via XWayland) floating pill with audio level bars
     tray.py             # pystray system tray with icon generation
