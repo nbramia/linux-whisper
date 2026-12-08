@@ -1814,3 +1814,38 @@ class TestPreRoll:
         app._on_recording_start()
         app._audio.get_pre_roll.assert_called_once_with(1.0)
         assert len(fed) == 1 and len(fed[0]) == 2 * len(pre)
+
+
+class TestStartsWithoutDisplay:
+    """After a GPU reset kills the desktop session, systemd restarts the
+    service with DISPLAY empty; the tray and overlay must not stop it."""
+
+    async def test_tray_display_error_is_not_fatal(self, monkeypatch):
+        import sys
+        import types
+
+        app = _make_app()
+        broken = types.ModuleType("linux_whisper.tray")
+
+        def _fail(*_a, **_k):
+            raise RuntimeError('Bad display name ""')
+
+        broken.SystemTray = _fail
+        monkeypatch.setitem(sys.modules, "linux_whisper.tray", broken)
+        await app._setup_tray()
+        assert app._tray is None
+
+    async def test_overlay_display_error_is_not_fatal(self, monkeypatch):
+        import sys
+        import types
+
+        app = _make_app()
+        broken = types.ModuleType("linux_whisper.overlay")
+
+        def _fail(*_a, **_k):
+            raise RuntimeError("cannot open display")
+
+        broken.Overlay = _fail
+        monkeypatch.setitem(sys.modules, "linux_whisper.overlay", broken)
+        await app._setup_overlay()
+        assert app._overlay is None

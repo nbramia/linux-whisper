@@ -48,7 +48,7 @@ def _ensure_stub(name: str) -> None:
     if name not in sys.modules:
         try:
             __import__(name)
-        except ImportError:
+        except Exception:  # missing, or pystray failing to reach an X display
             sys.modules[name] = MagicMock()
 
 

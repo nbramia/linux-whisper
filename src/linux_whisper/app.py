@@ -223,6 +223,12 @@ class App:
             logger.info("System tray ready")
         except ImportError:
             logger.warning("pystray not available, running without system tray")
+        except Exception as exc:
+            # pystray connects to the X display at import. After a GPU reset
+            # takes the desktop session down, systemd restarts this service
+            # with DISPLAY empty, and an uncaught Xlib error made every
+            # restart fail. Dictation does not need the tray.
+            logger.warning("System tray unavailable (%s), running without it", exc)
 
     async def _setup_overlay(self) -> None:
         if not self.config.overlay.enabled:
@@ -232,7 +238,7 @@ class App:
             from linux_whisper.overlay import Overlay
 
             overlay = Overlay(self.config.overlay)
-        except ImportError as exc:
+        except Exception as exc:  # no display (see _setup_tray) or GTK missing
             logger.warning("Overlay unavailable: %s — running without recording pill", exc)
             return
 

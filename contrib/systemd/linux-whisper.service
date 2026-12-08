@@ -1,6 +1,9 @@
 [Unit]
 Description=Linux Whisper voice dictation
 After=graphical-session.target pipewire.service
+# Stop with the desktop session and start again with the next one. When a GPU
+# reset crashed GNOME, the service otherwise kept restarting with no display.
+PartOf=graphical-session.target
 Wants=pipewire.service
 
 [Service]
