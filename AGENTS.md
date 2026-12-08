@@ -79,6 +79,15 @@ python -m tests.benchmarks.run --compare tests/benchmarks/baseline/current.json 
 - `passthrough` text fixtures must come out byte-identical. An edit there is the pipeline paraphrasing, which `vision.md` treats as a correctness bug — fail the candidate even if every other metric improved.
 - Any non-zero `thinking_leaks` fails a run outright, regardless of other metrics.
 
+**GPU rules for benchmark runs on nathan-linux.** Every process that touches the GPU holds one SDMA queue for its whole life. The topology allows 6 (the kernel 8), and llama-server, the LifeOS API and the whisper worker hold 3 at rest. Running three model servers and a whisper worker beside them got queue allocations refused ("No more SDMA queue to allocate"), the failure that preceded the July host freeze.
+
+1. Before starting, count holders with `ls /sys/class/kfd/kfd/proc | wc -l`, and run only when at least 2 are free.
+2. Run one GPU process at a time, and reuse it across models and runs instead of starting one per model or per run.
+3. Stay clear of 03:30 to about 05:00 (LifeOS nightly sync and reindex) and of the vault index job, which runs every 15 minutes.
+4. Afterwards, check that no benchmark process is left in `/sys/class/kfd/kfd/proc`, and that `journalctl -k --since -1h | grep SDMA` shows no refusal.
+
+**Score on Nathan's own voice.** `~/dictation-fixtures` holds 28 read prompts recorded on 2026-08-10, too few to separate two models closer than about 5 points of WER. `~/dictation-prompts/mine.txt` holds 160 sentences taken from his own typed and dictated prompts, recorded with `python -m tests.benchmarks.record --prompts ~/dictation-prompts/mine.txt --out ~/dictation-fixtures-mine --resume`. Score with `--fixtures-dir ~/dictation-fixtures-mine` and report a paired bootstrap interval, not only the point WER.
+
 ## Escalation Rules
 
 The agent can autonomously plan, implement, test, review, and merge changes. It **must stop and ask a human** before proceeding if any of these apply:

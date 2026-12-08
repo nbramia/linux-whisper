@@ -471,3 +471,17 @@ class TestRunnerCli:
         assert merged["latency"]["stt"]["p95_ms"] == 1.0
         assert merged["latency"]["polish_4a"]["p95_ms"] == 2.0
         assert merged["stt"]["wer"] == 0.1
+
+
+# ── Recorder prompt files ────────────────────────────────────────────────────
+
+
+def test_prompt_file_ids_follow_line_numbers(tmp_path):
+    from tests.benchmarks.record import load_prompt_file
+
+    path = tmp_path / "mine.txt"
+    path.write_text("First sentence to read.\n\n# skipped for now\nSecond one, with a comma.\n")
+    assert load_prompt_file(path) == [
+        ("mine-001", "First sentence to read.", ("own",)),
+        ("mine-004", "Second one, with a comma.", ("own",)),
+    ]
