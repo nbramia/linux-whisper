@@ -18,14 +18,24 @@ audio bytes sent inline after transcribe commands.
 # not cover I001. Do not remove these markers, and do not "tidy" this block.
 # tests/test_stt.py asserts this ordering.
 # isort: off
+import os
+
+# The protocol gets its own copy of stdout, and fd 1 then points at stderr.
+# When a GPU fault aborts whisper.cpp, ggml prints a gdb backtrace to stdout;
+# on the protocol pipe that arrived as a multi-megabyte "response" and failed
+# the dictation with a protocol error instead of a clean worker death
+# (2026-12-08, after an amdgpu reset).
+_PROTOCOL_OUT = os.fdopen(os.dup(1), "wb", buffering=0)
+os.dup2(2, 1)
+
 from pywhispercpp.model import Model as _WhisperModel  # noqa: E402,F401
 
-import json
-import logging
-import struct
-import sys
+import json  # noqa: E402
+import logging  # noqa: E402
+import struct  # noqa: E402
+import sys  # noqa: E402
 
-import numpy as np
+import numpy as np  # noqa: E402
 # isort: on
 
 # ── Logging ───────────────────────────────────────────────────────────
@@ -63,7 +73,7 @@ def _send_msg(stdout, msg: dict) -> None:
 
 def main() -> None:
     stdin = sys.stdin.buffer
-    stdout = sys.stdout.buffer
+    stdout = _PROTOCOL_OUT
 
     # First message: init with model path
     init_msg = _recv_msg(stdin)

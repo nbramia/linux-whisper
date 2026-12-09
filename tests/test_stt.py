@@ -196,6 +196,16 @@ class TestWorkerImportOrder:
             "— importing numpy first segfaults the ROCm backend"
         )
 
+    def test_worker_moves_stdout_off_the_protocol_pipe_first(self):
+        """A GPU abort's backtrace must land on stderr, not in a protocol frame."""
+        from pathlib import Path
+
+        import linux_whisper.stt as stt_pkg
+
+        src = (Path(stt_pkg.__file__).parent / "whisper_gpu_worker.py").read_text()
+        assert src.index("os.dup2(2, 1)") < src.index("from pywhispercpp")
+        assert "stdout = _PROTOCOL_OUT" in src
+
     def test_entrypoint_preload_is_also_guarded(self):
         """`__main__.py` carries the identical preload and the same hazard."""
         from pathlib import Path
