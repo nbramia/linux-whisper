@@ -141,7 +141,7 @@ On the development machine, PipeWire and WirePlumber are restarted routinely, fo
 
 ## Memory Pressure
 
-When the development machine is loaded (CI, many agent sessions, swap full), an idle dictation process gets swapped out and the next fn press stalls on disk for seconds: the audio watchdog fires, the kernel drops keyboard events, and the dictation is lost. The main process and the GPU worker therefore lock the pages they touch (`memlock.py`, `mlock2(MLOCK_ONFAULT)` per mapping), and the unit sets `CPUWeight=1000`. Check `VmLck`/`VmSwap` in `/proc/<pid>/status` and the "Keeping the ... in RAM" log lines when investigating a stall. Never provoke an OOM kill on nathan-linux to test this: it pages Nathan. Memory caps and `homelab-ci.slice` belong to homelab, as does any `MemoryMin` protection on `user.slice`.
+When the development machine is loaded (CI, many agent sessions, swap full), an idle dictation process gets swapped out and the next fn press stalls on disk for seconds: the audio watchdog fires, the kernel drops keyboard events, and the dictation is lost. The main process therefore locks the pages it touches (`memlock.py`, `mlock2(MLOCK_ONFAULT)` per mapping), the unit sets `CPUWeight=1000`, and homelab's `MemoryMin` on the user slice protects the rest. Do not lock the GPU worker or put the stage 4c model on the GPU: both were in place when the amdgpu ring resets of 2026-12-08 happened, and Nathan had them reversed. Check `VmLck`/`VmSwap` in `/proc/<pid>/status` and the "Keeping the ... in RAM" log lines when investigating a stall. Never provoke an OOM kill on nathan-linux to test this: it pages Nathan. Memory caps and `homelab-ci.slice` belong to homelab, as does any `MemoryMin` protection on `user.slice`.
 
 ## Latency Budgets
 
@@ -155,7 +155,7 @@ Referenced during planning to assess whether a change is safe.
 | 4a. Disfluency removal | < 15ms | < 15ms |
 | 4b. Punctuation | < 15ms | < 15ms |
 | 4d. Number/date formatting | < 1ms | < 1ms |
-| 4c. LLM correction (conditional) | ~150ms | ~370ms |
+| 4c. LLM correction (conditional) | ~150ms | ~370ms nominal; over the 3 s budget measured under load (the development machine runs it on CPU since 2026-12-08) |
 | 5. Text injection (persistent keyboard, 110 chars) | ~45ms (~0.4ms/char) | same |
 | **Total (simple, 110 chars)** | **~385ms** | **~2.6s** |
 | **Total (with LLM)** | **~535ms** | **~2.9s** |

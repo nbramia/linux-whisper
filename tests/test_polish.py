@@ -2741,3 +2741,28 @@ class TestAlreadyPunctuatedInput:
         assert restorer.process("go back and review the issue and the two PRs") == (
             "Go back, and review the issue, and the two PRs."
         )
+
+
+class TestLLMProcessDevices:
+    @pytest.mark.parametrize(("layers", "hidden"), [(0, True), (-1, False)])
+    def test_cpu_child_sees_no_gpu(self, monkeypatch, layers, hidden):
+        seen = {}
+
+        class _StopError(Exception):
+            pass
+
+        def fake_popen(*_args, env=None, **_kwargs):
+            seen["env"] = env
+            raise _StopError
+
+        monkeypatch.setattr(llm_mod.subprocess, "Popen", fake_popen)
+        with pytest.raises(_StopError):
+            llm_mod.LLMProcess(
+                model_path="m.gguf", n_ctx=8, n_threads=1, n_threads_batch=1,
+                n_gpu_layers=layers,
+            )
+        env = seen["env"]
+        if hidden:
+            assert env["HIP_VISIBLE_DEVICES"] == "-1" and env["ROCR_VISIBLE_DEVICES"] == "-1"
+        else:
+            assert env is None

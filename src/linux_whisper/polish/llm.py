@@ -87,8 +87,15 @@ class LLMProcess:
     ) -> None:
         del verbose  # the child always loads quietly
         self._lock = threading.Lock()
+        env = None
+        if n_gpu_layers == 0:
+            # The ROCm build of llama.cpp opens a GPU context even with no
+            # layers offloaded (an SDMA queue among it). A CPU model is meant to
+            # leave the GPU alone, so the child sees no devices.
+            env = {**os.environ, "HIP_VISIBLE_DEVICES": "-1", "ROCR_VISIBLE_DEVICES": "-1"}
         self._process = subprocess.Popen(
             [sys.executable, str(_WORKER_SCRIPT)],
+            env=env,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=None,  # inherit, so llama.cpp's messages reach the journal
