@@ -365,10 +365,11 @@ positioned per `overlay.position` in config. It runs on GTK3 via XWayland
 doesn't implement `wlr-layer-shell`) and never takes input focus, so dictated
 text always lands in whatever application you're actually typing into.
 
-It has three looks:
+It has four looks:
 - **Normal:** live bars, green while you speak.
 - **Amber, "Loading model · keep talking":** the speech model is still loading. That happens only if you start dictating right after the service starts, because the model loads in the background at startup. Everything you say meanwhile is recorded and transcribed, and the bars show it.
 - **Blue, with a sweeping pulse:** the key has been released and the text is being transcribed. It lasts until the text is typed.
+- **Red, "Microphone is muted":** the microphone is muted, so nothing is being recorded. It appears half a second into a muted recording and stays for a few seconds after release, alongside a desktop notification. Nothing is typed. Unmute the microphone and dictate again.
 
 Clicks pass through the pill.
 

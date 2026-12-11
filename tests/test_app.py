@@ -1849,3 +1849,120 @@ class TestStartsWithoutDisplay:
         monkeypatch.setitem(sys.modules, "linux_whisper.overlay", broken)
         await app._setup_overlay()
         assert app._overlay is None
+
+
+# ---------------------------------------------------------------------------
+# Muted microphone
+# ---------------------------------------------------------------------------
+
+
+def _chunks_of(samples: np.ndarray):
+    async def _fake_chunks():
+        yield FakeAudioChunk(samples=samples, is_final=False)
+        yield FakeAudioChunk(samples=np.empty(0, dtype=np.float32), is_final=True)
+
+    return _fake_chunks
+
+
+class TestMutedMicrophone:
+    async def test_digital_silence_is_reported_not_transcribed(self, caplog):
+        app = _make_app(_make_config(audio=AudioConfig(auto_gain=False)))
+        app._audio = MagicMock()
+        app._stt = MagicMock()
+        app._audio.audio_chunks = _chunks_of(np.zeros(32000, dtype=np.float32))
+
+        with caplog.at_level(logging.WARNING, logger="linux_whisper.app"):
+            result = await app._process_pipeline()
+
+        assert result is None
+        assert app._mic_was_muted is True
+        app._stt.finalize.assert_not_called()
+        app._stt.reset.assert_called_once()
+        assert any("microphone is muted" in r.getMessage() for r in caplog.records)
+
+    async def test_room_noise_is_not_mistaken_for_a_muted_mic(self):
+        app = _make_app(_make_config(audio=AudioConfig(auto_gain=False)))
+        app._audio = MagicMock()
+        app._stt = MagicMock()
+        app._stt.finalize.return_value = FakeTranscriptResult(full_text="")
+        quiet = np.zeros(32000, dtype=np.float32)
+        quiet[1000] = 1 / 32768  # a single least-significant bit of noise
+        app._audio.audio_chunks = _chunks_of(quiet)
+
+        await app._process_pipeline()
+
+        assert app._mic_was_muted is False
+        app._stt.finalize.assert_called_once()
+
+    async def test_muted_recording_shows_the_notice_and_notifies(self):
+        from linux_whisper.app import _MUTED_NOTICE_S
+
+        app = _make_app()
+        app._overlay = MagicMock()
+        await app.state.transition(AppState.RECORDING)
+
+        async def _muted_pipeline():
+            app._mic_was_muted = True
+            return None
+
+        with patch.object(app, "_process_pipeline", side_effect=_muted_pipeline), \
+             patch.object(app, "_notify_mic_muted") as notify:
+            await app._handle_recording_stop()
+
+        app._overlay.show_notice.assert_called_once_with("muted", _MUTED_NOTICE_S)
+        app._overlay.hide.assert_not_called()
+        notify.assert_called_once()
+        assert app.state.is_idle
+
+    async def test_ordinary_empty_result_just_hides_the_pill(self):
+        app = _make_app()
+        app._overlay = MagicMock()
+        await app.state.transition(AppState.RECORDING)
+
+        with patch.object(app, "_process_pipeline", new_callable=AsyncMock) as pipe, \
+             patch.object(app, "_notify_mic_muted") as notify:
+            pipe.return_value = None
+            await app._handle_recording_stop()
+
+        app._overlay.hide.assert_called_once()
+        app._overlay.show_notice.assert_not_called()
+        notify.assert_not_called()
+
+    def test_notification_goes_through_notify_send(self):
+        app = _make_app()
+        with patch("linux_whisper.app.shutil.which", return_value="/usr/bin/notify-send"), \
+             patch("linux_whisper.app.subprocess.Popen") as popen:
+            app._notify_mic_muted()
+        argv = popen.call_args[0][0]
+        assert argv[0] == "/usr/bin/notify-send"
+        assert "Microphone is muted" in argv
+
+    def test_no_notify_send_is_not_an_error(self):
+        app = _make_app()
+        with patch("linux_whisper.app.shutil.which", return_value=None), \
+             patch("linux_whisper.app.subprocess.Popen") as popen:
+            app._notify_mic_muted()
+        popen.assert_not_called()
+
+    async def test_pill_turns_muted_while_recording_then_back(self):
+        app = _make_app()
+        app._overlay = MagicMock()
+        app._audio = MagicMock()
+        levels = {"zeros": True}
+
+        def _recent(_seconds):
+            if levels["zeros"]:
+                return np.zeros(1600, dtype=np.float32)
+            return np.full(1600, 0.01, dtype=np.float32)
+
+        app._audio.get_pre_roll.side_effect = _recent
+        await app.state.transition(AppState.RECORDING)
+        with patch("linux_whisper.app._MUTED_DETECT_S", 0.05):
+            task = asyncio.ensure_future(app._feed_audio_levels())
+            await asyncio.sleep(0.2)
+            app._overlay.set_phase.assert_called_with("muted")
+            levels["zeros"] = False  # unmuted mid-recording
+            await asyncio.sleep(0.1)
+            app._overlay.set_phase.assert_called_with("recording")
+            await app.state.transition(AppState.PROCESSING)
+            await asyncio.wait_for(task, 1.0)

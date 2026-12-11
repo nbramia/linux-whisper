@@ -180,4 +180,4 @@ The default STT backend is whisper.cpp large-v3-turbo on the ROCm GPU, in a subp
 | `focus.py` | Focused app detection (X11/Sway/Hyprland) for tone adaptation |
 | `snippets.py` | Voice snippet matching — fuzzy, bypasses polish pipeline |
 | `inject/injector.py` | Display server detection, 4 injection backends (Wayland types through one virtual keyboard kept open from startup, named so Toshy does not grab it), `leading_space` rule for successive dictations |
-| `overlay.py` | GTK3 (via XWayland) floating recording pill — primary recording indicator, on the primary monitor under Wayland (XWayland's pointer position is stale there), never takes focus, click-through; three looks: recording, amber "loading model", blue "transcribing" |
+| `overlay.py` | GTK3 (via XWayland) floating recording pill — primary recording indicator, on the primary monitor under Wayland (XWayland's pointer position is stale there), never takes focus, click-through; four looks: recording, amber "loading model", blue "transcribing", red "microphone is muted" (a recording of exact zeros is reported, not transcribed) |
