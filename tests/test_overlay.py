@@ -924,3 +924,58 @@ class TestTranscribingLook:
         win._draw(None, cr)
         assert _Colors.BORDER_TRANSCRIBING in cr.colours
         assert cr.texts == []
+
+
+def _hold_timers(mock_gtk) -> None:
+    """Let GLib timeouts be fired by the test instead of immediately."""
+    mock_gtk.GLib.timeout_add.side_effect = lambda interval, fn, *args: 1
+
+
+class TestMutedLook:
+    def test_muted_draws_a_red_caption_and_no_bars(self, mock_gtk):
+        from linux_whisper.overlay import _MUTED_CAPTION, PHASE_MUTED, _Colors
+
+        win = _visible_window(PHASE_MUTED)
+        cr = _RecordingCairo()
+        assert win._draw(None, cr) is True
+        assert cr.texts == [_MUTED_CAPTION]
+        assert _Colors.BORDER_MUTED in cr.colours
+        assert _Colors.CAPTION_MUTED in cr.colours
+        assert _Colors.BAR_IDLE not in cr.colours
+
+    def test_notice_shows_then_hides_itself(self, mock_gtk):
+        from linux_whisper.overlay import PHASE_MUTED, _OverlayWindow
+
+        _hold_timers(mock_gtk)
+        win = _OverlayWindow("bottom-center")
+        win.show_notice(PHASE_MUTED, 4.0)
+        assert win._visible_state is True
+        assert win.phase == PHASE_MUTED
+        delay, expire = mock_gtk.GLib.timeout_add.call_args[0]
+        assert delay == 4000
+        assert expire() is False  # one-shot
+        assert win._visible_state is False
+
+    def test_notice_does_not_hide_a_recording_started_meanwhile(self, mock_gtk):
+        from linux_whisper.overlay import PHASE_MUTED, PHASE_RECORDING, _OverlayWindow
+
+        _hold_timers(mock_gtk)
+        win = _OverlayWindow("bottom-center")
+        win.show_notice(PHASE_MUTED, 4.0)
+        _, expire = mock_gtk.GLib.timeout_add.call_args[0]
+        win.set_recording(True, PHASE_RECORDING)  # the next dictation
+        expire()
+        assert win._visible_state is True
+        assert win.phase == PHASE_RECORDING
+
+    def test_facade_dispatches_the_notice(self, mock_gtk):
+        from linux_whisper.overlay import PHASE_MUTED
+
+        overlay = Overlay()
+        overlay.start()
+        try:
+            _hold_timers(mock_gtk)
+            overlay.show_notice(PHASE_MUTED, 4.0)
+            assert overlay._window.phase == PHASE_MUTED
+        finally:
+            overlay.stop()

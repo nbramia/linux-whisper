@@ -114,6 +114,7 @@ _LOADING_PILL_WIDTH = 320
 _WINDOW_WIDTH = _LOADING_PILL_WIDTH
 _LOADING_BAR_COUNT = 10  # bars drawn beside the caption while loading
 _LOADING_CAPTION = "Loading model \u00b7 keep talking"
+_MUTED_CAPTION = "Microphone is muted"
 _CAPTION_FONT_SIZE = 12.0
 _PILL_RADIUS = 20
 _BAR_COUNT = 16  # number of audio level bars
@@ -133,7 +134,10 @@ _BAR_RELEASE = 0.18  # fall back gently, so speech reads as continuous
 PHASE_RECORDING = "recording"
 PHASE_LOADING = "loading"
 PHASE_TRANSCRIBING = "transcribing"
-_PHASES = (PHASE_RECORDING, PHASE_LOADING, PHASE_TRANSCRIBING)
+# The microphone delivers digital silence (muted at the source): shown while
+# recording, and for a few seconds after a recording that captured nothing.
+PHASE_MUTED = "muted"
+_PHASES = (PHASE_RECORDING, PHASE_LOADING, PHASE_TRANSCRIBING, PHASE_MUTED)
 
 # cairo operator constants, spelled out numerically to avoid a hard `import
 # cairo` dependency purely for two constants (pycairo ships with PyGObject's
@@ -181,6 +185,9 @@ class _Colors:
     BORDER_TRANSCRIBING = (0.45, 0.65, 1.0, 1.0)
     BAR_TRANSCRIBING = (0.40, 0.60, 0.95, 0.9)
     BAR_TRANSCRIBING_PEAK = (0.65, 0.82, 1.0, 1.0)
+    # Microphone muted: red, captioned, no bars (there is no signal).
+    BORDER_MUTED = (0.95, 0.35, 0.35, 1.0)
+    CAPTION_MUTED = (1.0, 0.72, 0.72, 1.0)
 
 
 def _mix(
@@ -353,6 +360,7 @@ class _OverlayWindow:
         self._seed_pending = False
         self._bar_heights: list[float] = [0.0] * _BAR_COUNT
         self._phase: float = 0.0  # animation phase
+        self._notice_token = 0  # identifies the latest show_notice() call
         self._lock = threading.Lock()
 
     # -- entry points, always run on the overlay's own GTK thread (marshalled
@@ -397,6 +405,27 @@ class _OverlayWindow:
         elif not active and was_active:
             self._stop_tick()
             self._window.hide()
+
+    def show_notice(self, phase: str, seconds: float) -> None:
+        """Show the pill in *phase* for *seconds*, then hide it.
+
+        The hide is skipped if the pill has changed look since (a new
+        recording started), so a notice never cuts a recording's pill short.
+        """
+        self.set_recording(True, phase)
+        with self._lock:
+            self._phase_name = phase
+            self._notice_token += 1
+            token = self._notice_token
+
+        def _expire() -> bool:
+            with self._lock:
+                current = self._notice_token == token and self._phase_name == phase
+            if current:
+                self.set_recording(False)
+            return False
+
+        GLib.timeout_add(int(seconds * 1000), _expire)
 
     def set_phase(self, phase: str) -> None:
         """Switch the look of a visible pill; ignored while hidden."""
@@ -555,11 +584,14 @@ class _OverlayWindow:
             phase_name = self._phase_name
 
         loading = phase_name == PHASE_LOADING
-        pill_width = min(width, _LOADING_PILL_WIDTH if loading else _PILL_WIDTH)
+        muted = phase_name == PHASE_MUTED
+        wide = loading or muted
+        pill_width = min(width, _LOADING_PILL_WIDTH if wide else _PILL_WIDTH)
         pill_x = (width - pill_width) / 2
         border = {
             PHASE_LOADING: _Colors.BORDER_LOADING,
             PHASE_TRANSCRIBING: _Colors.BORDER_TRANSCRIBING,
+            PHASE_MUTED: _Colors.BORDER_MUTED,
         }.get(phase_name, _Colors.BORDER)
 
         self._draw_rounded_rect(cr, pill_x, 0, pill_width, height, _PILL_RADIUS)
@@ -570,6 +602,16 @@ class _OverlayWindow:
         cr.stroke()
 
         center_y = height / 2
+        if muted:
+            self._draw_caption(
+                cr,
+                _MUTED_CAPTION,
+                pill_x + _PILL_RADIUS + 8,
+                pill_x + pill_width,
+                center_y,
+                _Colors.CAPTION_MUTED,
+            )
+            return True
         if loading:
             # The newest levels, beside the caption.
             shown = bars[_BAR_COUNT - _LOADING_BAR_COUNT :]
@@ -589,13 +631,25 @@ class _OverlayWindow:
 
         if loading:
             text_x = start_x + len(shown) * (_BAR_WIDTH + _BAR_GAP) + 8
-            self._draw_caption(cr, _LOADING_CAPTION, text_x, pill_x + pill_width, center_y)
+            self._draw_caption(
+                cr,
+                _LOADING_CAPTION,
+                text_x,
+                pill_x + pill_width,
+                center_y,
+                _Colors.CAPTION_LOADING,
+            )
 
         return True
 
     @staticmethod
     def _draw_caption(
-        cr: object, text: str, left: float, pill_right: float, center_y: float
+        cr: object,
+        text: str,
+        left: float,
+        pill_right: float,
+        center_y: float,
+        colour: tuple[float, float, float, float],
     ) -> None:
         """Draw *text* vertically centred, shrinking it to fit the pill."""
         cr.select_font_face("Sans", 0, 1)  # normal slant, bold weight
@@ -609,7 +663,7 @@ class _OverlayWindow:
             cr.set_font_size(size)
             extents = cr.text_extents(text)
         y_bearing, text_height = extents[1], extents[3]
-        cr.set_source_rgba(*_Colors.CAPTION_LOADING)
+        cr.set_source_rgba(*colour)
         cr.move_to(left, center_y - y_bearing - text_height / 2)
         cr.show_text(text)
 
@@ -731,6 +785,11 @@ class Overlay:
         """Switch the visible pill to *phase* (one of the ``PHASE_*`` names)."""
         if self._window is not None:
             self._dispatch(self._window.set_phase, phase)
+
+    def show_notice(self, phase: str, seconds: float) -> None:
+        """Show the pill in *phase* for *seconds*, then hide it."""
+        if self._window is not None:
+            self._dispatch(self._window.show_notice, phase, seconds)
 
     def hide(self) -> None:
         """Hide the pill (recording stopped)."""

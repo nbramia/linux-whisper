@@ -563,10 +563,11 @@ recording start and disappears on stop — WisprFlow-style, so feedback lives
 where you're looking instead of the top bar. Renders via GTK3 + Cairo, kept
 isolated from asyncio and the real-time audio thread in its own daemon thread.
 
-**Three looks.** The pill shows what the app is doing:
+**Four looks.** The pill shows what the app is doing:
 - **Recording:** the normal pill, with a grey border and bars that follow the microphone. The bars turn green while speech is detected.
 - **Loading model:** shown when a recording starts before the STT model has loaded. The pill widens to 320 px, its border and bars turn amber, and it reads "Loading model · keep talking". The bars still follow the microphone, because everything said during the load is recorded and transcribed. The app reads the engine's optional `is_loaded` flag (not part of the `STTEngine` protocol; engines without it count as loaded). It shows this look from the hotkey thread before `start_stream()` blocks. While the load runs, it feeds the bars from a level loop gated on its own flag, because the state machine reaches RECORDING only after the load. A release during the load is not seen until the load ends (issue #83), so the pill stays amber until then.
 - **Transcribing:** from the moment the recording stops until the text is typed. The border turns blue, and a pulse sweeps across the bars about once a second instead of following the microphone.
+- **Microphone muted:** a muted PipeWire source delivers exact zeros, which a live microphone never does: room noise alone was about 60/32768 on the development machine's lavalier. Once 0.5 s of the level loop's samples are all zero, the recording pill widens, turns red and reads "Microphone is muted". It goes back to the normal look as soon as a non-zero sample arrives. At release, a recording whose chunks held no non-zero sample at all is not sent to STT. The app logs a warning, shows the red pill for 4 s (`Overlay.show_notice`, whose timed hide is skipped if a new recording has changed the look meanwhile), and sends a desktop notification through `notify-send` when it is installed. Without this, a muted microphone looked like a broken app: each dictation was silently dropped as "nothing above the noise floor".
 
 The window is always 320x40, as wide as the loading pill; the narrower pills are drawn centred in it. It has an empty X input shape, so clicks go through the pill and its transparent margins to the window underneath.
 

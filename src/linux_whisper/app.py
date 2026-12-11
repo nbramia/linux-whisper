@@ -6,7 +6,9 @@ import asyncio
 import logging
 import math
 import os
+import shutil
 import signal
+import subprocess
 import time
 from typing import TYPE_CHECKING
 
@@ -42,6 +44,11 @@ _LEVEL_SPAN_DB = 30.0        # dB above the noise floor that fills a bar
 _SPEECH_ON_NORM = 0.25       # ~7.5 dB above floor to latch speech on
 _SPEECH_OFF_NORM = 0.15      # ~4.5 dB to latch it off again (hysteresis)
 _ABSOLUTE_SILENCE_RMS = 0.004  # never call true silence speech
+# A muted source delivers exact zeros; a live microphone never does (room
+# noise alone measured ~60/32768 on the development machine's lavalier).
+# This long a run of zeros while recording turns the pill to "muted".
+_MUTED_DETECT_S = 0.5
+_MUTED_NOTICE_S = 4.0  # how long the pill says so after a silent recording
 _INITIAL_NOISE_FLOOR = 0.003
 _NOISE_FLOOR_ALPHA = 0.02    # adapts in ~1s of quiet, and only while quiet
 
@@ -102,6 +109,10 @@ class App:
         # during a recording replaces ``_stt``; the recording still finishes
         # on the engine that holds its audio.
         self._recording_stt: STTEngine | None = None
+        # Whether this recording's audio held any non-zero sample; a recording
+        # without one came from a muted microphone.
+        self._recording_heard = False
+        self._mic_was_muted = False
         self._stt_feed: asyncio.Future[tuple[int, list[np.ndarray]]] | None = None
         # True while a recording waits on the hotkey thread for the STT model
         # to load. Written on that thread, read by the level feed on the loop.
@@ -481,6 +492,7 @@ class App:
                 )
 
         self._recording_stt = stt
+        self._recording_heard = False
         try:
             if stt:
                 stt.start_stream()
@@ -550,8 +562,10 @@ class App:
         if self._overlay:
             self._overlay.set_phase("transcribing")
 
+        muted = False
         try:
             text = await self._process_pipeline()
+            muted = self._mic_was_muted
             if text:
                 await self._inject_text(text)
                 latency = time.monotonic() - start_time
@@ -567,8 +581,39 @@ class App:
             await asyncio.sleep(0.5)
         finally:
             if self._overlay:
-                self._overlay.hide()
+                if muted:
+                    self._overlay.show_notice("muted", _MUTED_NOTICE_S)
+                else:
+                    self._overlay.hide()
             await self.state.transition(AppState.IDLE)
+        if muted:
+            self._notify_mic_muted()
+
+    def _notify_mic_muted(self) -> None:
+        """Tell the user the dictation was lost to a muted microphone.
+
+        A desktop notification as well as the pill: the pill is gone in a
+        few seconds, and the user may not have been looking at it.
+        """
+        notify_send = shutil.which("notify-send")
+        if notify_send is None:
+            return
+        try:
+            subprocess.Popen(
+                [
+                    notify_send,
+                    "--app-name=Linux Whisper",
+                    "--icon=microphone-sensitivity-muted-symbolic",
+                    "Microphone is muted",
+                    "Nothing was recorded, so nothing was typed. "
+                    "Unmute the microphone and dictate again.",
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError as exc:
+            logger.debug("Could not show the muted-microphone notification: %s", exc)
 
     async def _feed_audio_levels(self, active: Callable[[], bool] | None = None) -> None:
         """Feed the overlay/tray a live speech level while recording.
@@ -601,6 +646,11 @@ class App:
 
         last_speech = False
         noise_floor = _INITIAL_NOISE_FLOOR
+        # Only the recording look switches to "muted": the loading look must
+        # stay up until the model is ready, and is replaced then anyway.
+        watch_mute = active is None
+        silent_since: float | None = None
+        showing_muted = False
 
         if active is None:
             def active() -> bool:
@@ -610,6 +660,19 @@ class App:
             try:
                 recent = self._audio.get_pre_roll(_LEVEL_WINDOW_S)
                 if len(recent) > 0:
+                    if watch_mute and self._overlay:
+                        now = time.monotonic()
+                        if np.any(recent):
+                            silent_since = None
+                            if showing_muted:
+                                showing_muted = False
+                                self._overlay.set_phase("recording")
+                        else:
+                            if silent_since is None:
+                                silent_since = now
+                            if not showing_muted and now - silent_since >= _MUTED_DETECT_S:
+                                showing_muted = True
+                                self._overlay.set_phase("muted")
                     rms = float(np.sqrt(np.mean(recent ** 2)))
 
                     level_db = 20.0 * math.log10(max(rms, 1e-6))
@@ -647,6 +710,7 @@ class App:
         """Run the full pipeline: collect audio → STT → polish → text."""
         stt = self._recording_stt or self._stt
         self._recording_stt = None
+        self._mic_was_muted = False
         if not self._audio or not stt:
             return None
 
@@ -670,6 +734,13 @@ class App:
             logger.info(
                 "Recording: %.1fs audio (%d samples)", n_samples / 16000, n_samples
             )
+            if not self._recording_heard:
+                self._mic_was_muted = True
+                logger.warning(
+                    "The microphone is muted: the %.1fs recording is digital silence",
+                    n_samples / 16000,
+                )
+                return None
 
             if collected:
                 # An engine without its own gain control gets the whole
@@ -757,6 +828,8 @@ class App:
         async for chunk in audio.audio_chunks():
             if chunk.samples is not None and len(chunk.samples) > 0:
                 n_samples += len(chunk.samples)
+                if not self._recording_heard and np.any(chunk.samples):
+                    self._recording_heard = True
                 if live:
                     stt.feed_audio(self._to_pcm(chunk.samples))
                 else:
